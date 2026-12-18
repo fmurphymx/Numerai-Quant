@@ -1,0 +1,254 @@
+name: Entrenar Numerai
+on:
+  workflow_dispatch:
+    inputs:
+      publicar:
+        description: 'Guardar model.enc en main y sustituir el modelo actual (requiere MODEL_KEY)'
+        type: boolean
+        default: false
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: entrenar-numerai
+  cancel-in-progress: false
+
+jobs:
+  entrenar:
+    if: github.ref == 'refs/heads/main' && !github.event.repository.fork
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    env:
+      OMP_NUM_THREADS: '2'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+      - name: Instalar y comprobar dependencias
+        run: |
+          python -m pip install -r requirements.txt
+          python -m unittest -v
+      - name: Comprobar clave antes de entrenar
+        if: inputs.publicar
+        env:
+          MODEL_KEY: ${{ secrets.MODEL_KEY }}
+        run: |
+          python - <<'PY'
+          import os
+          from cryptography.fernet import Fernet
+          try:
+              Fernet(os.environ["MODEL_KEY"].encode())
+          except Exception:
+              raise SystemExit("Falta MODEL_KEY o su formato no es válido.") from None
+          PY
+      - name: Entrenar y validar con datos históricos v6.0
+        run: |
+          python -u - <<'PY'
+          import json
+          import shutil
+          import gc
+          from pathlib import Path
+          import numpy as np
+          import pandas as pd
+          import pyarrow.parquet as pq
+          import lightgbm as lgb
+          import os
+
+          from scipy.stats import norm
+          from numerapi import NumerAPI
+
+          VERSION = "v6.0"
+          FEATURE_SET = "small"
+          TARGET = "target"
+          DATE = "date"
+          ID = "numerai_ticker"
+          SEED = 42
+          MAX_TRAIN_ROWS = 200_000
+          BATCH_SIZE = 65_536
+          EMBARGO_DAYS = 105
+          VALIDATION_STRIDE = 1
+          N_ESTIMATORS = 300
+          ROOT = Path(os.environ["RUNNER_TEMP"]) / "data"
+          ROOT.mkdir(parents=True, exist_ok=True)
+          napi = NumerAPI(show_progress_bars=False)
+          print(f"Espacio libre: {shutil.disk_usage(ROOT).free / 2**30:.1f} GiB")
+
+          assert MAX_TRAIN_ROWS > 0 and VALIDATION_STRIDE >= 1
+
+          def download(name, refresh=False):
+              remote = f"{VERSION}/{name}"
+              local = ROOT / name
+              if refresh:
+                  local.unlink(missing_ok=True)
+              if not local.exists():
+                  try:
+                      napi.download_dataset(remote, str(local))
+                  except Exception as exc:
+                      local.unlink(missing_ok=True)
+                      raise RuntimeError(f"No se descargó {name}: {type(exc).__name__}") from None
+              return local
+
+          with download("features.json").open() as f:
+              metadata = json.load(f)
+          features = [f for f in metadata["feature_sets"][FEATURE_SET] if f != "feature_country"]
+          assert features
+          print(f"Features: {len(features)} | Target: {TARGET}")
+          train_path = download("train.parquet")
+          val_path = download("validation.parquet")
+          train_file = pq.ParquetFile(train_path)
+          val_file = pq.ParquetFile(val_path)
+          for pf in (train_file, val_file):
+              assert set([DATE, ID, TARGET] + features) <= set(pf.schema_arrow.names)
+
+          def dates_in_file(pf):
+              result = set()
+              for batch in pf.iter_batches(batch_size=BATCH_SIZE, columns=[DATE]):
+                  dates = pd.to_datetime(batch.to_pandas()[DATE], errors="raise")
+                  result.update(dates.dropna().unique())
+              return pd.DatetimeIndex(sorted(result))
+
+          val_dates = dates_in_file(val_file)
+          assert len(val_dates)
+          cutoff = val_dates.min() - pd.Timedelta(days=EMBARGO_DAYS)
+          selected_dates = val_dates[::VALIDATION_STRIDE]
+          print("Primera fecha de validación:", val_dates.min())
+          print("Entrenamiento anterior a:", cutoff)
+          print("Fechas de validación seleccionadas:", len(selected_dates))
+
+          def sample_training(pf, cutoff):
+              rng = np.random.default_rng(SEED)
+              pool = None
+              seen = 0
+              for batch in pf.iter_batches(batch_size=BATCH_SIZE, columns=[DATE, TARGET] + features):
+                  df = batch.to_pandas()
+                  df[DATE] = pd.to_datetime(df[DATE])
+                  df = df.loc[(df[DATE] < cutoff) & df[TARGET].notna()].copy()
+                  if df.empty:
+                      continue
+                  seen += len(df)
+                  df[features + [TARGET]] = df[features + [TARGET]].astype("float32")
+                  df = df.copy()
+                  df["_priority"] = rng.random(len(df))
+                  if pool is not None and len(pool) >= MAX_TRAIN_ROWS:
+                      df = df.loc[df["_priority"] < pool["_priority"].max()]
+                  if df.empty:
+                      continue
+                  pool = df if pool is None else pd.concat([pool, df], ignore_index=True)
+                  if len(pool) > MAX_TRAIN_ROWS:
+                      pool = pool.nsmallest(MAX_TRAIN_ROWS, "_priority")
+              if pool is None or pool.empty:
+                  raise ValueError("No hay filas de entrenamiento elegibles")
+              print(f"Filas elegibles: {seen:,}; muestra: {len(pool):,}")
+              return pool.drop(columns="_priority").reset_index(drop=True)
+
+          train = sample_training(train_file, cutoff)
+          print(train[DATE].agg(["min", "max"]))
+          assert train[DATE].max() < cutoff
+          params = dict(
+              objective="regression", n_estimators=N_ESTIMATORS, learning_rate=0.05,
+              max_depth=5, num_leaves=31, min_child_samples=100,
+              colsample_bytree=0.3, reg_lambda=1.0,
+              random_state=SEED, n_jobs=2, verbosity=-1,
+          )
+          model = lgb.LGBMRegressor(**params)
+          model.fit(train[features], train[TARGET])
+
+          assert model.booster_.feature_name() == features
+          del train
+          gc.collect()
+          parts = []
+          for batch in val_file.iter_batches(batch_size=BATCH_SIZE, columns=[ID, DATE, TARGET] + features):
+              df = batch.to_pandas()
+              df[DATE] = pd.to_datetime(df[DATE])
+              df = df.loc[df[DATE].isin(selected_dates)]
+              if df.empty:
+                  continue
+              part = df[[ID, DATE, TARGET]].copy()
+              part["raw_prediction"] = model.predict(df[features].astype("float32"))
+              parts.append(part)
+          assert parts, "Validación vacía"
+          validation = pd.concat(parts, ignore_index=True)
+          del parts
+          gc.collect()
+          assert not validation.duplicated([DATE, ID]).any(), "Identificadores duplicados por fecha"
+          assert np.isfinite(validation["raw_prediction"]).all()
+          validation["prediction"] = validation.groupby(DATE)["raw_prediction"].rank(pct=True, method="average")
+          print(f"Predicciones históricas: {len(validation):,}")
+
+          def numerai_corr(pred, target):
+              # CORR de referencia: rango gaussiano, potencia signada 1.5, Pearson.
+              x = pd.Series(np.asarray(pred, dtype=float))
+              y = pd.Series(np.asarray(target, dtype=float))
+              valid = np.isfinite(x) & np.isfinite(y)
+              x, y = x[valid], y[valid]
+              if len(x) < 3 or x.nunique() < 2 or y.nunique() < 2:
+                  return np.nan
+              a = norm.ppf((x.rank(method="average") - 0.5) / len(x))
+              b = y - y.mean()
+              power = lambda z: np.sign(z) * np.abs(z)**1.5
+              return float(np.corrcoef(power(a), power(b))[0, 1])
+
+          scores = pd.Series({date: numerai_corr(g["raw_prediction"], g[TARGET])
+                              for date, g in validation.groupby(DATE, sort=True)}, name="CORR").dropna()
+          assert not scores.empty, "No hay fechas con targets maduros y CORR definida"
+          std = scores.std(ddof=1)
+          cumulative = scores.cumsum()
+          peak = cumulative.cummax().clip(lower=0)
+          drawdown = cumulative - peak
+          metrics = pd.Series({"Fechas evaluadas": len(scores), "CORR media": scores.mean(),
+                               "Desviación CORR": std, "Sharpe CORR (sin anualizar)": scores.mean()/std if std > 0 else np.nan,
+                               "Fracción positiva": (scores > 0).mean(), "Drawdown CORR acumulada": drawdown.min()})
+          print(metrics.to_string(float_format=lambda v: f"{v:.5f}"))
+          print("Nota: los targets de fechas próximas se solapan; las observaciones no son independientes.")
+
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as out:
+              print("## Validación histórica de LightGBM", file=out)
+              print("CORR sin neutralizar. Las fechas se solapan. Estas métricas no representan pagos.", file=out)
+              print("\n| Medida | Resultado |\n|---|---:|",file=out)
+              for name,value in metrics.items():
+                  print(f"| {name} | {value:.6g} |",file=out)
+          model.booster_.save_model(str(ROOT.parent / "candidate.txt"))
+          PY
+      - name: Cifrar y verificar con daily.py
+        if: inputs.publicar
+        env:
+          MODEL_KEY: ${{ secrets.MODEL_KEY }}
+        run: |
+          python - <<'PY'
+          import os
+          from pathlib import Path
+          from cryptography.fernet import Fernet
+          import pyarrow.parquet as pq
+          from daily import load_model, predict, ID
+          root = Path(os.environ["RUNNER_TEMP"])
+          cipher = Fernet(os.environ["MODEL_KEY"].encode())
+          payload = (root / "candidate.txt").read_bytes()
+          dest = Path("model.enc")
+          dest.write_bytes(cipher.encrypt(payload))
+          assert cipher.decrypt(dest.read_bytes()) == payload
+          model = load_model()
+          source = pq.ParquetFile(root / "data/validation.parquet")
+          frame = next(source.iter_batches(batch_size=4096, columns=[ID]+model.feature_name())).to_pandas()
+          frame = frame.drop_duplicates(ID)
+          frame.to_parquet(root / "verify.parquet", index=False)
+          assert len(predict(model, root / "verify.parquet")) == len(frame)
+          print("Modelo cifrado verificado con el lector de producción.")
+          PY
+      - name: Guardar solo model.enc en main
+        if: inputs.publicar
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -- model.enc
+          git commit -m 'Actualizar modelo cifrado de Numerai Classic' -- model.enc
+          gh auth setup-git
+          git push origin HEAD:main
