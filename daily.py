@@ -47,9 +47,20 @@ def run(api, model, send=False):
     if not num:
         raise RuntimeError("No current round")
     if send:
-        model_id = os.environ["NUMERAI_MODEL_ID"].strip()
-        if not model_id or model_id not in api.get_models().values():
-            raise ValueError("Check Classic model ID")
+                models = api.get_models()
+
+        matches = [
+            model_id
+            for name, model_id in models.items()
+            if name.upper() == "SURVIVAL"
+        ]
+
+        if len(matches) != 1:
+            raise ValueError("SURVIVAL no identificado")
+
+        model_id = matches[0]
+
+        print("Modelo seleccionado: SURVIVAL")
         if selected(api, num, model_id):
             print(f"Ronda {num} con envío seleccionado. Se conserva.")
             return
