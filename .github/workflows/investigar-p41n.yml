@@ -1,0 +1,283 @@
+name: P41N - Experimento de tamaño de muestra
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: p41n-investigacion
+  cancel-in-progress: false
+
+jobs:
+  investigar:
+    if: github.ref == 'refs/heads/main' && !github.event.repository.fork
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    env:
+      OMP_NUM_THREADS: '2'
+      OPENBLAS_NUM_THREADS: '2'
+      MKL_NUM_THREADS: '2'
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+          cache: pip
+      - name: Instalar dependencias
+        run: python -m pip install -r requirements.txt
+      - name: Comparar cinco tamaños de entrenamiento
+        run: |
+          python -u - <<'PY'
+          """Numerai v6.0 - nested training-size experiment. No account or submission."""
+          import gc
+          import json
+          import os
+          import shutil
+          from pathlib import Path
+
+          import lightgbm as lgb
+          import numpy as np
+          import pandas as pd
+          import pyarrow.parquet as pq
+          from numerapi import NumerAPI
+          from scipy.stats import norm
+
+          VERSION = "v6.0"
+          DATE, ID, TARGET = "date", "numerai_ticker", "target"
+          SEED, BATCH, EMBARGO = 42, 65536, 105
+          CHECK_START = pd.Timestamp("2024-01-01")
+          SIZES = (200_000, 500_000, 1_000_000, 2_000_000)
+          PARAMS = dict(
+              objective="regression", n_estimators=300, learning_rate=0.05,
+              max_depth=5, num_leaves=31, min_child_samples=100,
+              colsample_bytree=0.3, reg_lambda=1.0,
+              random_state=SEED, n_jobs=2, verbosity=-1,
+          )
+
+
+          def download(root):
+              api = NumerAPI(show_progress_bars=False)
+              for name in ("features.json", "train.parquet", "validation.parquet"):
+                  path = root / name
+                  if not path.exists():
+                      try:
+                          api.download_dataset(f"{VERSION}/{name}", str(path))
+                      except Exception as exc:
+                          path.unlink(missing_ok=True)
+                          raise RuntimeError(f"Descarga fallida: {name} ({type(exc).__name__})") from None
+              return json.loads((root / "features.json").read_text())
+
+
+          def dates_in_file(pf):
+              result = set()
+              for batch in pf.iter_batches(batch_size=BATCH, columns=[DATE]):
+                  result.update(pd.to_datetime(batch.to_pandas()[DATE], errors="raise").dropna().unique())
+              if not result:
+                  raise ValueError("Sin fechas de validación")
+              return pd.DatetimeIndex(sorted(result))
+
+
+          def collect_training(pf, features, cutoff, root):
+              # Store float32 columns and priorities on disk. Read only selected columns.
+              n = pf.metadata.num_rows
+              d = len(features)
+              x = np.memmap(root / "x.bin", mode="w+", dtype=np.float32, shape=(n, d))
+              y = np.memmap(root / "y.bin", mode="w+", dtype=np.float32, shape=(n,))
+              priorities = np.empty(n, dtype=np.float64)
+              rng = np.random.default_rng(SEED)
+              seen = 0
+              for batch in pf.iter_batches(batch_size=BATCH, columns=[DATE, TARGET] + features):
+                  df = batch.to_pandas()
+                  date = pd.to_datetime(df[DATE], errors="raise")
+                  df = df.loc[(date < cutoff) & df[TARGET].notna()]
+                  if df.empty:
+                      continue
+                  end = seen + len(df)
+                  x[seen:end] = df[features].to_numpy(dtype=np.float32)
+                  y[seen:end] = df[TARGET].to_numpy(dtype=np.float32)
+                  priorities[seen:end] = rng.random(len(df))
+                  seen = end
+              if not seen:
+                  raise ValueError("Sin observaciones elegibles")
+              x.flush()
+              y.flush()
+              # Identical uniform random priorities to SURVIVAL. Nested samples.
+              order = np.argsort(priorities[:seen], kind="stable")
+              print(f"Filas elegibles: {seen:,}", flush=True)
+              return x, y, order
+
+
+          def fit_models(x, y, order, features):
+              models = {}
+              sizes = sorted(set(min(k, len(order)) for k in SIZES) | {len(order)})
+              for size in sizes:
+                  print(f"Entrenamiento de {size:,} filas", flush=True)
+                  idx = order[:size]
+                  sample = pd.DataFrame(np.asarray(x[idx], dtype=np.float32), columns=features)
+                  target = np.asarray(y[idx], dtype=np.float32)
+                  model = lgb.LGBMRegressor(**PARAMS)
+                  model.fit(sample, target)
+                  models[size] = model.booster_
+                  del sample, target, model
+                  gc.collect()
+              return models
+
+
+          def numerai_corr(pred, target):
+              x, y = pd.Series(pred, dtype=float), pd.Series(target, dtype=float)
+              valid = np.isfinite(x) & np.isfinite(y)
+              x, y = x[valid], y[valid]
+              if len(x) < 3 or x.nunique() < 2 or y.nunique() < 2:
+                  return np.nan
+              a = norm.ppf((x.rank(method="average") - 0.5) / len(x))
+              b = y - y.mean()
+              power = lambda z: np.sign(z) * np.abs(z)**1.5
+              return float(np.corrcoef(power(a), power(b))[0, 1])
+
+
+          def validate(pf, features, models):
+              parts = []
+              for batch in pf.iter_batches(batch_size=BATCH, columns=[DATE, ID, TARGET] + features):
+                  df = batch.to_pandas()
+                  part = df[[DATE, ID, TARGET]].copy()
+                  part[DATE] = pd.to_datetime(part[DATE], errors="raise")
+                  values = df[features].to_numpy(dtype=np.float32)
+                  for size, model in models.items():
+                      part[str(size)] = model.predict(values, num_threads=2)
+                      if not np.isfinite(part[str(size)]).all():
+                          raise ValueError("Predicciones no finitas")
+                  parts.append(part)
+              if not parts:
+                  raise ValueError("Sin predicciones de validación")
+              validation = pd.concat(parts, ignore_index=True)
+              del parts
+              if validation.duplicated([DATE, ID]).any():
+                  raise ValueError("Identificadores duplicados por fecha")
+              scores = {}
+              for date, group in validation.groupby(DATE, sort=True):
+                  # Reset indices to align targets and predictions identically.
+                  target = group[TARGET].to_numpy()
+                  scores[date] = {str(size): numerai_corr(group[str(size)].to_numpy(), target)
+                                  for size in models}
+              result = pd.DataFrame.from_dict(scores, orient="index").sort_index()
+              result.index.name = DATE
+              result = result.dropna(how="any")
+              if result.empty:
+                  raise ValueError("Sin fechas con CORR común válida")
+              return result
+
+
+          def metrics(s):
+              cumulative = s.cumsum()
+              dd = (cumulative - cumulative.cummax().clip(lower=0)).min()
+              std = s.std(ddof=1)
+              return s.mean(), s.mean()/std if std > 0 else np.nan, (s > 0).mean(), dd
+
+
+          def block_ci(difference, block=13, n_boot=2000):
+              # Moving-block bootstrap of paired weekly score differences.
+              # Approximation; dependence may extend beyond 13 weeks.
+              arr = difference.to_numpy(dtype=float)
+              n = len(arr)
+              if n < block * 2:
+                  return np.nan, np.nan
+              rng = np.random.default_rng(SEED)
+              starts = rng.integers(0, n-block+1, size=(n_boot, int(np.ceil(n/block))))
+              idx = (starts[:, :, None] + np.arange(block)).reshape(n_boot, -1)[:, :n]
+              return tuple(np.quantile(arr[idx].mean(axis=1), [0.025, 0.975]))
+
+
+          def report(scores, out, seen, features, cutoff):
+              out.mkdir(parents=True, exist_ok=True)
+              scores.to_csv(out / "corr_por_fecha.csv")
+              dev = scores.loc[scores.index < CHECK_START - pd.Timedelta(days=EMBARGO)]
+              check = scores.loc[scores.index >= CHECK_START]
+              if len(dev) < 26 or len(check) < 26:
+                  raise ValueError("Periodos de comparación insuficientes")
+              base = scores.columns[0]
+              # Select by mean CORR on development dates only.
+              best = dev.mean().idxmax()
+              lines = [
+                  "# P41N · Efecto del tamaño de muestra",
+                  f"Observaciones elegibles: {seen:,}. Variables: {len(features)}. Árboles: 300.",
+                  f"Entrenamiento anterior a {cutoff.date()}. Control: {int(base):,} filas.",
+                  f"Desarrollo: {dev.index.min().date()} a {dev.index.max().date()} ({len(dev)} fechas).",
+                  f"Comprobación temporal: {check.index.min().date()} a {check.index.max().date()} ({len(check)} fechas).",
+                  "Se excluyen 105 días entre desarrollo y comprobación al comparar candidatos.",
+                  "La CORR sin neutralizar no es una métrica de pago. La validación histórica ya fue consultada para SURVIVAL.",
+                  "",
+                  "| Filas | CORR total | Sharpe total* | % positivas | Drawdown CORR | CORR desarrollo | CORR comprobación | Δ comprobación vs control |",
+                  "|---:|---:|---:|---:|---:|---:|---:|---:|",
+              ]
+              rows = []
+              for size in scores.columns:
+                  mean, sharpe, positive, dd = metrics(scores[size])
+                  delta = check[size] - check[base]
+                  lo, hi = block_ci(delta)
+                  row = dict(filas=int(size), corr_total=mean, sharpe_total=sharpe,
+                             positivas=positive, drawdown_corr=dd, corr_desarrollo=dev[size].mean(),
+                             corr_comprobacion=check[size].mean(), delta_comprobacion=delta.mean(),
+                             delta_ic95_inf=lo, delta_ic95_sup=hi)
+                  rows.append(row)
+                  lines.append(f"| {int(size):,} | {mean:.6f} | {sharpe:.4f} | {100*positive:.2f}% | {dd:.6f} | {dev[size].mean():.6f} | {check[size].mean():.6f} | {delta.mean():+.6f} |")
+              pd.DataFrame(rows).to_csv(out / "comparacion.csv", index=False)
+              delta = check[best] - check[base]
+              lo, hi = block_ci(delta)
+              lines.extend([
+                  "",
+                  "* Sharpe de CORR sin anualizar. No representa una cartera ni rentabilidad de NMR.",
+                  f"**Candidato por CORR de desarrollo: {int(best):,} filas.**",
+                  f"Diferencia media en comprobación frente al control: {delta.mean():+.6f}.",
+                  f"Intervalo bootstrap por bloques de 13 fechas (aprox. 95%): [{lo:+.6f}, {hi:+.6f}].",
+                  "Las observaciones se solapan y el intervalo es exploratorio. No se elige modelo mediante las fechas de comprobación.",
+                  "Sin modificación de modelos, credenciales, envíos o staking.",
+              ])
+              # Keep the Markdown table contiguous.
+              summary = "\n".join(lines)+"\n"
+              (out / "resumen.md").write_text(summary, encoding="utf-8")
+              print(summary, flush=True)
+              if os.getenv("GITHUB_STEP_SUMMARY"):
+                  with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
+                      f.write(summary)
+
+
+          def main(root, out):
+              root.mkdir(parents=True, exist_ok=True)
+              print(f"Espacio libre: {shutil.disk_usage(root).free/2**30:.2f} GiB", flush=True)
+              meta = download(root)
+              features = [f for f in meta["feature_sets"]["small"] if f != "feature_country"]
+              if not features or not all(f.startswith("feature_") for f in features):
+                  raise ValueError("Variables inesperadas")
+              train, val = (pq.ParquetFile(root / (n + ".parquet")) for n in ("train", "validation"))
+              for pf in (train, val):
+                  if not set([DATE, ID, TARGET] + features) <= set(pf.schema_arrow.names):
+                      raise ValueError("Columnas faltantes")
+              val_dates = dates_in_file(val)
+              cutoff = val_dates.min() - pd.Timedelta(days=EMBARGO)
+              x, y, order = collect_training(train, features, cutoff, root)
+              seen = len(order)
+              models = fit_models(x, y, order, features)
+              del x, y, order
+              gc.collect()
+              (root / "x.bin").unlink()
+              (root / "y.bin").unlink()
+              print("Evaluación común de los cinco tamaños", flush=True)
+              scores = validate(val, features, models)
+              report(scores, out, seen, features, cutoff)
+
+
+          if __name__ == "__main__":
+              base = Path(os.environ.get("RUNNER_TEMP", "."))
+              main(base / "data", Path("resultados-p41n"))
+          PY
+      - name: Guardar resultados de comparación
+        uses: actions/upload-artifact@v4
+        with:
+          name: resultados-p41n
+          path: resultados-p41n/
+          if-no-files-found: error
+          retention-days: 30
