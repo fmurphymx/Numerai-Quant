@@ -1,7 +1,17 @@
 name: Numerai Classic
 
 on:
+
   workflow_dispatch:
+
+    inputs:
+
+      check_account:
+        description: 'Verificar cuenta y modelo SURVIVAL sin enviar'
+        required: true
+        default: true
+        type: boolean
+
   schedule:
     - cron: '7,22,42 12 * * 2-6'
 
@@ -13,44 +23,73 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+
   predict:
+
     if: github.ref == 'refs/heads/main' && !github.event.repository.fork && (github.event_name == 'workflow_dispatch' || vars.ENABLE_SUBMISSIONS == 'true')
 
     runs-on: ubuntu-latest
-    timeout-minutes: 12
+
+    timeout-minutes: 15
+
+    env:
+      OMP_NUM_THREADS: '2'
 
     steps:
+
       - name: Descargar repositorio
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           persist-credentials: false
 
       - name: Configurar Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: '3.12'
+          cache: pip
 
       - name: Instalar dependencias
-        run: python -m pip install -r requirements.txt
+        run: |
+          python -m pip install -r requirements.txt
 
-      - name: Ejecutar pruebas
-        run: python -m unittest -v
+      - name: Ejecutar pruebas automatizadas
+        run: |
+          python -m unittest -v
 
-      - name: Simulación manual
-        if: github.event_name == 'workflow_dispatch' && hashFiles('model.enc') != ''
+      - name: Verificar existencia del modelo
+        run: |
+          test -s model.enc
+          echo "Modelo cifrado encontrado"
+
+      - name: Simulación sin autenticación
+        if: github.event_name == 'workflow_dispatch' && !inputs.check_account
         env:
           MODEL_KEY: ${{ secrets.MODEL_KEY }}
-        run: python daily.py
+        run: |
+          python daily.py
 
-      - name: Prueba sin modelo
-        if: github.event_name == 'workflow_dispatch' && hashFiles('model.enc') == ''
-        run: echo "Pruebas completadas. Falta entrenar el modelo."
+      - name: Verificar cuenta de Numerai y SURVIVAL
+        if: github.event_name == 'workflow_dispatch' && inputs.check_account
+        env:
+          MODEL_KEY: ${{ secrets.MODEL_KEY }}
+          NUMERAI_PUBLIC_ID: ${{ secrets.NUMERAI_PUBLIC_ID }}
+          NUMERAI_SECRET_KEY: ${{ secrets.NUMERAI_SECRET_KEY }}
+        run: |
+          python daily.py --check-account
 
-      - name: Envío automático a Numerai
+      - name: Envío automático a SURVIVAL
         if: github.event_name == 'schedule' && vars.ENABLE_SUBMISSIONS == 'true'
         env:
           MODEL_KEY: ${{ secrets.MODEL_KEY }}
           NUMERAI_PUBLIC_ID: ${{ secrets.NUMERAI_PUBLIC_ID }}
           NUMERAI_SECRET_KEY: ${{ secrets.NUMERAI_SECRET_KEY }}
-          NUMERAI_MODEL_ID: ${{ secrets.NUMERAI_MODEL_ID }}
-        run: python daily.py --send
+        run: |
+          python daily.py --send
+
+      - name: Resumen de ejecución
+        if: success()
+        run: |
+          echo "## Numerai Classic" >> "$GITHUB_STEP_SUMMARY"
+          echo "Modelo configurado: SURVIVAL" >> "$GITHUB_STEP_SUMMARY"
+          echo "Evento: ${{ github.event_name }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "Ejecución completada correctamente." >> "$GITHUB_STEP_SUMMARY"
