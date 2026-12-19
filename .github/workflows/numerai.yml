@@ -1,17 +1,17 @@
 name: Numerai Classic
 
 on:
-
   workflow_dispatch:
-
     inputs:
-
-      check_account:
-        description: 'Verificar cuenta y modelo SURVIVAL sin enviar'
+      modo:
+        description: 'Acción para SURVIVAL'
         required: true
-        default: true
-        type: boolean
-
+        type: choice
+        default: Verificar sin enviar
+        options:
+          - Verificar sin enviar
+          - Simular sin cuenta
+          - Enviar a SURVIVAL
   schedule:
     - cron: '7,22,42 12 * * 2-6'
 
@@ -23,73 +23,75 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-
   predict:
-
     if: github.ref == 'refs/heads/main' && !github.event.repository.fork && (github.event_name == 'workflow_dispatch' || vars.ENABLE_SUBMISSIONS == 'true')
-
     runs-on: ubuntu-latest
-
     timeout-minutes: 15
-
     env:
       OMP_NUM_THREADS: '2'
-
     steps:
-
-      - name: Descargar repositorio
-        uses: actions/checkout@v5
+      - uses: actions/checkout@v5
         with:
           persist-credentials: false
-
-      - name: Configurar Python
-        uses: actions/setup-python@v6
+      - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
           cache: pip
 
-      - name: Instalar dependencias
+      - name: Comprobar activación del envío manual
+        if: inputs.modo == 'Enviar a SURVIVAL' && vars.ENABLE_SUBMISSIONS != 'true'
+        run: |
+          echo "::error::Envíos desactivados. Revisa ENABLE_SUBMISSIONS."
+          exit 1
+
+      - name: Instalar dependencias y ejecutar pruebas
         run: |
           python -m pip install -r requirements.txt
-
-      - name: Ejecutar pruebas automatizadas
-        run: |
           python -m unittest -v
-
-      - name: Verificar existencia del modelo
-        run: |
           test -s model.enc
-          echo "Modelo cifrado encontrado"
 
-      - name: Simulación sin autenticación
-        if: github.event_name == 'workflow_dispatch' && !inputs.check_account
+      - name: Simular sin cuenta
+        if: github.event_name == 'workflow_dispatch' && inputs.modo == 'Simular sin cuenta'
         env:
           MODEL_KEY: ${{ secrets.MODEL_KEY }}
-        run: |
-          python daily.py
+        run: python daily.py
 
-      - name: Verificar cuenta de Numerai y SURVIVAL
-        if: github.event_name == 'workflow_dispatch' && inputs.check_account
+      - name: Verificar sin enviar
+        if: github.event_name == 'workflow_dispatch' && inputs.modo == 'Verificar sin enviar'
         env:
           MODEL_KEY: ${{ secrets.MODEL_KEY }}
           NUMERAI_PUBLIC_ID: ${{ secrets.NUMERAI_PUBLIC_ID }}
           NUMERAI_SECRET_KEY: ${{ secrets.NUMERAI_SECRET_KEY }}
-        run: |
-          python daily.py --check-account
+        run: python daily.py --check-account
 
-      - name: Envío automático a SURVIVAL
-        if: github.event_name == 'schedule' && vars.ENABLE_SUBMISSIONS == 'true'
+      - name: Enviar a SURVIVAL
+        if: vars.ENABLE_SUBMISSIONS == 'true' && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.modo == 'Enviar a SURVIVAL'))
         env:
           MODEL_KEY: ${{ secrets.MODEL_KEY }}
           NUMERAI_PUBLIC_ID: ${{ secrets.NUMERAI_PUBLIC_ID }}
           NUMERAI_SECRET_KEY: ${{ secrets.NUMERAI_SECRET_KEY }}
         run: |
           python daily.py --send
-
-      - name: Resumen de ejecución
-        if: success()
-        run: |
-          echo "## Numerai Classic" >> "$GITHUB_STEP_SUMMARY"
-          echo "Modelo configurado: SURVIVAL" >> "$GITHUB_STEP_SUMMARY"
-          echo "Evento: ${{ github.event_name }}" >> "$GITHUB_STEP_SUMMARY"
-          echo "Ejecución completada correctamente." >> "$GITHUB_STEP_SUMMARY"
+          python - <<'PY'
+          import os
+          import time
+          from daily import NumerAPI, MODEL_NAME, get_model_id, selected
+          try:
+              api = NumerAPI()
+              model_id = get_model_id(api)
+              num = api.get_current_round()
+              for pause in (0, 10, 20, 30):
+                  time.sleep(pause)
+                  if selected(api, num, model_id):
+                      msg = f"{MODEL_NAME} · Ronda {num} · Envío seleccionado por Numerai."
+                      break
+              else:
+                  msg = f"{MODEL_NAME} · Ronda {num} · Sin selección confirmada. Revisa Submissions antes de repetir."
+                  print("::warning::" + msg)
+          except Exception as exc:
+              msg = f"No se pudo consultar la selección ({type(exc).__name__}). Revisa Submissions."
+              print("::warning::" + msg)
+          print(msg)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as out:
+              print(msg, file=out)
+          PY
