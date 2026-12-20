@@ -1,0 +1,333 @@
+name: Numerai SOF
+
+on:
+  workflow_dispatch:
+    inputs:
+      modo:
+        description: 'Acción exclusiva para SOF'
+        required: true
+        type: choice
+        default: Verificar sin enviar
+        options:
+          - Verificar sin enviar
+          - Simular sin cuenta
+          - Enviar a SOF
+  schedule:
+    - cron: '17,32,52 12 * * 2-6'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: numerai-sof
+  cancel-in-progress: false
+
+jobs:
+  predict:
+    if: github.ref == 'refs/heads/main' && !github.event.repository.fork && (github.event_name == 'workflow_dispatch' || (vars.ENABLE_SOF_SUBMISSIONS == 'true' && vars.ENABLE_SOF_AUTOMATIC == 'true'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      OMP_NUM_THREADS: '2'
+      OPENBLAS_NUM_THREADS: '2'
+      MKL_NUM_THREADS: '2'
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+          cache: pip
+
+      - name: Comprobar interruptor de envíos manuales
+        if: inputs.modo == 'Enviar a SOF' && vars.ENABLE_SOF_SUBMISSIONS != 'true'
+        run: |
+          echo "::error::SOF desactivado. Revisa la validación, verifica la simulación y aprueba explícitamente el modelo."
+          exit 1
+
+      - name: Preparar SOF y ejecutar pruebas aisladas
+        run: |
+          python -m pip install -r requirements.txt
+          test -s model-sof.enc
+          cat > "$RUNNER_TEMP/predict_sof.py" <<'PY'
+          """SOF v6 submission runner. Explicit approval of reviewed ciphertext required."""
+          import argparse
+          import hashlib
+          import json
+          import logging
+          import os
+          import tempfile
+          import time
+          from decimal import Decimal
+          from pathlib import Path
+
+          import lightgbm as lgb
+          import numpy as np
+          import pandas as pd
+          from cryptography.fernet import Fernet
+          from numerapi import NumerAPI
+
+          MODEL_NAME = "SOF"
+          VERSION = "v6.0"
+          ID = "numerai_ticker"
+          FEATURE_DIGEST = "5f20aedb502b0c7b053d2c2135ba1888531afc7d77c450987cfb1d1222242091"
+          MODEL_FILE = Path("model-sof.enc")
+          # Do not log API responses or presigned download URLs from public Actions.
+          logging.getLogger("numerapi").setLevel(logging.CRITICAL)
+
+
+          def load_model(path=MODEL_FILE):
+              raw = Fernet(os.environ["MODEL_KEY"].encode()).decrypt(path.read_bytes())
+              payload = json.loads(raw)
+              expected = dict(schema=1, model_name=MODEL_NAME, candidate="SOF-V6-J60", dataset=VERSION,
+                              feature_sha256=FEATURE_DIGEST, training_before="2018-09-21",
+                              training_stride=3, training_target="target_jupiter_60", n_estimators=2000)
+              if any(payload.get(k) != v for k,v in expected.items()) or not isinstance(payload.get("sample_size"), int) or payload["sample_size"] <= 0:
+                  raise ValueError("El archivo no pertenece al SOF congelado")
+              model = lgb.Booster(model_str=payload["model"])
+              cols = model.feature_name()
+              if (len(cols) != 100 or len(set(cols)) != 100 or model.num_trees() != 2000
+                  or hashlib.sha256("\n".join(cols).encode()).hexdigest() != FEATURE_DIGEST):
+                  raise ValueError("Modelo o variables distintos al candidato")
+              print("SOF · SOF-V6-J60 descifrado y verificado.")
+              print("SHA256 del archivo cifrado: "+hashlib.sha256(path.read_bytes()).hexdigest())
+              return model
+
+
+          def get_model(api):
+              if api.tournament_id != 8:
+                  raise ValueError("No es Numerai Classic")
+              models = api.get_models()
+              matches = [(name, mid) for name,mid in models.items() if name.upper() == MODEL_NAME]
+              if len(matches) != 1 or not matches[0][1]:
+                  raise ValueError("No se identificó exactamente SOF")
+              name, mid = matches[0]
+              if any(other_id == mid for other, other_id in models.items() if other != name):
+                  raise ValueError("ID compartido con otro modelo; envío bloqueado")
+              return name, mid
+
+
+          def inspect_stake(api,name):
+              # Read-only. Never call stake_set, stake_change, stake_decrease or restaking methods.
+              stake=api.stake_get(name)
+              active=stake is not None and Decimal(str(stake))!=Decimal("0")
+              print("SOF: se detectó stake activo; el envío puede afectar NMR." if active
+                    else "SOF: no se detectó stake activo.")
+              return active
+
+
+          def verify_approval(path=MODEL_FILE):
+              if os.getenv("ENABLE_SOF_SUBMISSIONS")!="true":
+                  raise ValueError("Envíos SOF deshabilitados")
+              actual=hashlib.sha256(path.read_bytes()).hexdigest()
+              if os.getenv("SOF_APPROVED_SHA256")!=actual:
+                  raise ValueError("El archivo cifrado de SOF no coincide con el modelo aprobado")
+              print("Aprobación del archivo SOF verificada.")
+
+
+          def submissions(api, num, model_id):
+              # The selected-only helper hides pending submissions; inspect all records to
+              # avoid duplicating a request that has not yet been selected.
+              query = """query($modelId: String) {
+                model(modelId: $modelId) {
+                  submissions {
+                    filename selected
+                    round { tournament number }
+                  }
+                }
+              }"""
+              result = api.raw_query(query, {"modelId": model_id}, authorization=True)
+              items = result["data"]["model"]["submissions"]
+              if not isinstance(items,list):
+                  raise ValueError("Consulta de envíos inválida")
+              return [s for s in items if s["round"]["tournament"] == api.tournament_id
+                      and s["round"]["number"] == num]
+
+
+          def predict(model, path):
+              cols = model.feature_name()
+              frame = pd.read_parquet(path, columns=[ID]+cols).set_index(ID)
+              if frame.empty or not frame.index.is_unique or frame.index.hasnans:
+                  raise ValueError("IDs inválidos")
+              x = frame[cols].astype("float32")
+              if np.isinf(x.to_numpy()).any() or x.isna().all(axis=1).any():
+                  raise ValueError("Datos inválidos")
+              raw = pd.Series(model.predict(x,num_threads=2), index=x.index, name="prediction")
+              if not np.isfinite(raw).all() or raw.nunique()<2:
+                  raise ValueError("Predicciones inválidas")
+              pred = raw.rank(pct=True,method="average").to_frame()
+              if not pred.prediction.between(0,1,inclusive="both").all():
+                  raise ValueError("Rangos inválidos")
+              return pred
+
+
+          def summary(message):
+              print(message, flush=True)
+              if os.getenv("GITHUB_STEP_SUMMARY"):
+                  with open(os.environ["GITHUB_STEP_SUMMARY"],"a",encoding="utf-8") as f:
+                      print(message,file=f)
+
+
+          def run(api, model, mode, model_path=MODEL_FILE):
+              if mode not in {"simulate","check","send"}:
+                  raise ValueError("Modo desconocido")
+              send = mode == "send"
+              if send:
+                  verify_approval(model_path)
+              name = model_id = None
+              if mode != "simulate":
+                  name, model_id = get_model(api)
+                  inspect_stake(api,name)
+                  print("Autenticación correcta: SOF.")
+              if send and not api.check_round_open():
+                  summary("SOF · Sin ronda abierta; no se envió nada.")
+                  return
+              num = api.get_current_round()
+              if not isinstance(num,int) or num<=0:
+                  raise RuntimeError("No hay ronda actual")
+              if mode != "simulate":
+                  existing = submissions(api,num,model_id)
+                  print("Consulta de envíos correcta.")
+                  if send and existing:
+                      status = "seleccionado" if any(s["selected"] for s in existing) else "preexistente, pendiente o no seleccionado"
+                      summary(f"SOF · Ronda {num} · Envío {status}; se conserva.")
+                      return
+              with tempfile.TemporaryDirectory() as tmp:
+                  live = Path(tmp)/"live.parquet"
+                  api.download_dataset(f"{VERSION}/live.parquet",dest_path=str(live),round_num=num)
+                  pred = predict(model,live)
+                  print(f"Ronda {num} · {len(pred):,} predicciones verificadas.")
+                  print(f"Rangos: mín. {pred.prediction.min():.6f}, máx. {pred.prediction.max():.6f}, media {pred.prediction.mean():.6f}.")
+                  if not send:
+                      summary(f"SOF · Ronda {num} · {len(pred):,} predicciones verificadas. Simulación sin envío.")
+                      return
+                  csv = Path(tmp)/"submission.csv"
+                  pred.to_csv(csv)
+                  # Recheck identity, stake, round and duplicates immediately before upload.
+                  if get_model(api) != (name,model_id):
+                      raise ValueError("Cambió el identificador")
+                  inspect_stake(api,name)
+                  verify_approval(model_path)
+                  if not api.check_round_open() or api.get_current_round() != num:
+                      raise RuntimeError("Ronda cerrada o distinta")
+                  if submissions(api,num,model_id):
+                      summary(f"SOF · Ronda {num} · Se conserva un envío preexistente.")
+                      return
+                  if not api.upload_predictions(str(csv),model_id=model_id):
+                      raise RuntimeError("No se recibió ID de envío")
+              for pause in (0,10,20,30):
+                  time.sleep(pause)
+                  try:
+                      if any(s["selected"] for s in submissions(api,num,model_id)):
+                          summary(f"SOF · Ronda {num} · Envío seleccionado por Numerai.")
+                          return
+                  except Exception:
+                      pass
+              message=f"SOF · Ronda {num} · Solicitud recibida; selección sin confirmar. Revisa Submissions antes de reintentar."
+              print("::warning::"+message)
+              summary(message)
+
+
+          def selftest():
+              from unittest.mock import Mock,patch
+              api=Mock()
+              api.tournament_id=8
+              api.get_models.return_value={"SOF":"s","P41N":"p","SURVIVAL":"v","PHOBOS":"o"}
+              api.stake_get.return_value=Decimal("1")
+              api.check_round_open.return_value=True
+              api.get_current_round.return_value=123
+              api.raw_query.return_value={"data":{"model":{"submissions":[]}}}
+              api.upload_predictions.return_value="demo"
+              good=pd.DataFrame({"prediction":[0.5,1.]},index=pd.Index(["a","b"],name=ID))
+              with tempfile.TemporaryDirectory() as tmp:
+                  model_path=Path(tmp)/"fixture.enc"
+                  model_path.write_bytes(b"mock")
+                  digest=hashlib.sha256(model_path.read_bytes()).hexdigest()
+                  with patch.dict(os.environ,ENABLE_SOF_SUBMISSIONS="false",SOF_APPROVED_SHA256=digest):
+                      for mode in ("simulate","check"):
+                          with patch(__name__+".predict",return_value=good):
+                              run(api,Mock(),mode,model_path)
+                          api.upload_predictions.assert_not_called()
+                      try: run(api,Mock(),"send",model_path)
+                      except ValueError: pass
+                      else: raise AssertionError("No respetó el interruptor")
+                  with patch.dict(os.environ,ENABLE_SOF_SUBMISSIONS="true",SOF_APPROVED_SHA256="incorrecto"):
+                      try: run(api,Mock(),"send",model_path)
+                      except ValueError: pass
+                      else: raise AssertionError("No protegió la huella")
+                  with patch.dict(os.environ,ENABLE_SOF_SUBMISSIONS="true",SOF_APPROVED_SHA256=digest):
+                      api.get_models.return_value={"P41N":"p","SURVIVAL":"v"}
+                      try: run(api,Mock(),"send",model_path)
+                      except ValueError: pass
+                      else: raise AssertionError("No protegió otros modelos")
+                      api.get_models.return_value={"SOF":"s","P41N":"s"}
+                      try: run(api,Mock(),"send",model_path)
+                      except ValueError: pass
+                      else: raise AssertionError("No protegió ID compartido")
+                      api.get_models.return_value={"SOF":"s","P41N":"p","SURVIVAL":"v"}
+                      api.raw_query.return_value={"data":{"model":{"submissions":[
+                          {"selected":False,"round":{"tournament":8,"number":123}}]}}}
+                      run(api,Mock(),"send",model_path)
+                      api.upload_predictions.assert_not_called()
+                      api.raw_query.return_value={"data":{"model":{"submissions":[]}}}
+                      api.get_current_round.side_effect=[123,124]
+                      with patch(__name__+".predict",return_value=good):
+                          try: run(api,Mock(),"send",model_path)
+                          except RuntimeError: pass
+                          else: raise AssertionError("No detectó cambio de ronda")
+                      api.upload_predictions.assert_not_called()
+                      api.get_current_round.side_effect=None
+                      def upload(path,model_id):
+                          assert model_id=="s" and list(pd.read_csv(path).columns)==[ID,"prediction"]
+                          api.raw_query.return_value={"data":{"model":{"submissions":[
+                              {"selected":True,"round":{"tournament":8,"number":123}}]}}}
+                          return "demo"
+                      api.upload_predictions.side_effect=upload
+                      with patch(__name__+".predict",return_value=good),patch("time.sleep"):
+                          run(api,Mock(),"send",model_path)
+                      api.upload_predictions.assert_called_once()
+                      api.stake_set.assert_not_called()
+                      api.stake_change.assert_not_called()
+                      api.stake_decrease.assert_not_called()
+              print("Pruebas de aprobación, aislamiento y envío simulado correctas.")
+
+
+          if __name__=="__main__":
+              parser=argparse.ArgumentParser()
+              parser.add_argument("mode",choices=["simulate","check","send","selftest"])
+              arg=parser.parse_args().mode
+              try:
+                  if arg=="selftest":
+                      os.environ.pop("GITHUB_STEP_SUMMARY",None)
+                      selftest()
+                  else:
+                      run(NumerAPI(show_progress_bars=False),load_model(),arg)
+              except Exception as exc:
+                  raise SystemExit(f"Error SOF: {type(exc).__name__}. Revisa archivo, aprobación, permisos y estado de ronda; no publiques credenciales.") from None
+          PY
+          python "$RUNNER_TEMP/predict_sof.py" selftest
+
+      - name: Simular sin cuenta
+        if: github.event_name == 'workflow_dispatch' && inputs.modo == 'Simular sin cuenta'
+        env:
+          MODEL_KEY: ${{ secrets.MODEL_KEY }}
+        run: python "$RUNNER_TEMP/predict_sof.py" simulate
+
+      - name: Verificar cuenta y modelo SOF sin enviar
+        if: github.event_name == 'workflow_dispatch' && inputs.modo == 'Verificar sin enviar'
+        env:
+          MODEL_KEY: ${{ secrets.MODEL_KEY }}
+          NUMERAI_PUBLIC_ID: ${{ secrets.NUMERAI_PUBLIC_ID }}
+          NUMERAI_SECRET_KEY: ${{ secrets.NUMERAI_SECRET_KEY }}
+        run: python "$RUNNER_TEMP/predict_sof.py" check
+
+      - name: Enviar exclusivamente a SOF
+        if: vars.ENABLE_SOF_SUBMISSIONS == 'true' && ((github.event_name == 'schedule' && vars.ENABLE_SOF_AUTOMATIC == 'true') || (github.event_name == 'workflow_dispatch' && inputs.modo == 'Enviar a SOF'))
+        env:
+          MODEL_KEY: ${{ secrets.MODEL_KEY }}
+          NUMERAI_PUBLIC_ID: ${{ secrets.NUMERAI_PUBLIC_ID }}
+          NUMERAI_SECRET_KEY: ${{ secrets.NUMERAI_SECRET_KEY }}
+          ENABLE_SOF_SUBMISSIONS: ${{ vars.ENABLE_SOF_SUBMISSIONS }}
+          SOF_APPROVED_SHA256: ${{ vars.SOF_APPROVED_SHA256 }}
+        run: python "$RUNNER_TEMP/predict_sof.py" send

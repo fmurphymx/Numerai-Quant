@@ -1,0 +1,527 @@
+name: Entrenar SOF - Migración v6
+
+on:
+  workflow_dispatch:
+    inputs:
+      publicar:
+        description: 'Publicar model-sof.enc después de entrenar y validar la migración (requiere MODEL_KEY)'
+        type: boolean
+        default: false
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: entrenar-sof
+  cancel-in-progress: false
+
+jobs:
+  entrenar:
+    if: github.ref == 'refs/heads/main' && !github.event.repository.fork
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    env:
+      OMP_NUM_THREADS: '2'
+      OPENBLAS_NUM_THREADS: '2'
+      MKL_NUM_THREADS: '2'
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+          cache: pip
+
+      - name: Instalar dependencias
+        run: python -m pip install -r requirements.txt numerai-tools==0.7.2
+
+      - name: Comprobar publicación inicial y clave
+        if: inputs.publicar
+        env:
+          MODEL_KEY: ${{ secrets.MODEL_KEY }}
+        run: |
+          test ! -e model-sof.enc || { echo "::error::SOF ya está publicado; no se sustituye automáticamente. No se reemplazará."; exit 1; }
+          python - <<'PY'
+          import os
+          from cryptography.fernet import Fernet
+          try:
+              Fernet(os.environ["MODEL_KEY"].encode())
+          except Exception:
+              raise SystemExit("MODEL_KEY ausente o inválida.") from None
+          PY
+
+      - name: Entrenar SOF y evaluar sus resultados históricos
+        run: |
+          python -u - <<'PY'
+          """SOF v6: migration of the 2025 notebook, with its original LightGBM architecture."""
+          import gc
+          import hashlib
+          import json
+          import logging
+          import os
+          from pathlib import Path
+
+          import lightgbm as lgb
+          import numpy as np
+          import pandas as pd
+          import pyarrow.parquet as pq
+          from numerapi import NumerAPI
+          from numerai_tools import scoring
+
+          logging.getLogger("numerapi").setLevel(logging.CRITICAL)
+          VERSION = "v6.0"
+          DATE, ID, TARGET = "date", "numerai_ticker", "target_jupiter_60"
+          BENCH = "lgbm_jupiter_60"
+          SEED, BATCH, EMBARGO = 42, 65536, 105
+          TRAIN_BEFORE = pd.Timestamp("2018-09-21")
+          VAL_START = pd.Timestamp("2019-01-04")
+          VAL_END = pd.Timestamp("2026-09-18")
+          CHECK_START = pd.Timestamp("2024-01-01")
+          CONTROL = "SOF"
+          STRIDE, TREES = 3, 2000
+          PARAMS = dict(
+              objective="regression", n_estimators=TREES, learning_rate=0.01,
+              max_depth=5, num_leaves=31, colsample_bytree=0.1,
+              min_child_samples=20, reg_lambda=0.0, random_state=SEED,
+              n_jobs=2, verbosity=-1,
+          )
+          FEATURES = ['feature_intelligence_1',
+           'feature_intelligence_41',
+           'feature_charisma_2',
+           'feature_charisma_5',
+           'feature_charisma_7',
+           'feature_charisma_11',
+           'feature_charisma_13',
+           'feature_charisma_77',
+           'feature_charisma_79',
+           'feature_charisma_85',
+           'feature_charisma_100',
+           'feature_charisma_138',
+           'feature_charisma_140',
+           'feature_charisma_143',
+           'feature_charisma_147',
+           'feature_charisma_148',
+           'feature_strength_5',
+           'feature_strength_16',
+           'feature_strength_28',
+           'feature_strength_34',
+           'feature_strength_50',
+           'feature_strength_53',
+           'feature_strength_55',
+           'feature_strength_59',
+           'feature_strength_61',
+           'feature_strength_65',
+           'feature_strength_67',
+           'feature_strength_71',
+           'feature_strength_79',
+           'feature_strength_83',
+           'feature_dexterity_7',
+           'feature_dexterity_14',
+           'feature_dexterity_53',
+           'feature_constitution_22',
+           'feature_constitution_29',
+           'feature_constitution_37',
+           'feature_constitution_45',
+           'feature_constitution_50',
+           'feature_constitution_90',
+           'feature_constitution_111',
+           'feature_constitution_121',
+           'feature_constitution_131',
+           'feature_constitution_168',
+           'feature_constitution_172',
+           'feature_constitution_177',
+           'feature_constitution_193',
+           'feature_constitution_213',
+           'feature_constitution_215',
+           'feature_constitution_217',
+           'feature_constitution_221',
+           'feature_constitution_227',
+           'feature_constitution_229',
+           'feature_constitution_233',
+           'feature_constitution_235',
+           'feature_constitution_239',
+           'feature_constitution_241',
+           'feature_constitution_247',
+           'feature_constitution_251',
+           'feature_constitution_253',
+           'feature_constitution_257',
+           'feature_constitution_259',
+           'feature_constitution_263',
+           'feature_constitution_265',
+           'feature_constitution_269',
+           'feature_constitution_273',
+           'feature_constitution_275',
+           'feature_constitution_277',
+           'feature_constitution_281',
+           'feature_constitution_285',
+           'feature_constitution_287',
+           'feature_constitution_289',
+           'feature_constitution_293',
+           'feature_constitution_297',
+           'feature_constitution_299',
+           'feature_constitution_302',
+           'feature_constitution_304',
+           'feature_constitution_308',
+           'feature_constitution_310',
+           'feature_constitution_314',
+           'feature_constitution_318',
+           'feature_constitution_322',
+           'feature_constitution_328',
+           'feature_constitution_332',
+           'feature_constitution_334',
+           'feature_constitution_338',
+           'feature_constitution_342',
+           'feature_constitution_346',
+           'feature_constitution_350',
+           'feature_wisdom_5',
+           'feature_wisdom_21',
+           'feature_wisdom_23',
+           'feature_wisdom_41',
+           'feature_wisdom_53',
+           'feature_wisdom_67',
+           'feature_wisdom_75',
+           'feature_wisdom_78',
+           'feature_wisdom_96',
+           'feature_endurance_7',
+           'feature_endurance_13',
+           'feature_endurance_69']
+          FEATURE_DIGEST = "5f20aedb502b0c7b053d2c2135ba1888531afc7d77c450987cfb1d1222242091"
+
+          def download(root, name):
+              path = root / name
+              if not path.exists():
+                  try:
+                      NumerAPI(show_progress_bars=False).download_dataset(f"{VERSION}/{name}", str(path))
+                  except Exception as exc:
+                      path.unlink(missing_ok=True)
+                      raise RuntimeError(f"No se descargó {name}: {type(exc).__name__}") from None
+              print(f"{name}: {path.stat().st_size/1e9:.2f} GB", flush=True)
+              return path
+
+
+          def dates_in_file(pf):
+              result = set()
+              for batch in pf.iter_batches(batch_size=BATCH, columns=[DATE]):
+                  result.update(pd.to_datetime(batch.to_pandas()[DATE], errors="raise").dropna().unique())
+              if not result:
+                  raise ValueError("Sin fechas de validación")
+              return pd.DatetimeIndex(sorted(result))
+
+
+
+          def collect_sof_training(pf):
+              # Original notebook kept every third era; v6 uses calendar dates.
+              # Select dates in chronological order, not random rows.
+              dates = dates_in_file(pf)
+              eligible = dates[dates < TRAIN_BEFORE]
+              chosen = eligible[::STRIDE]
+              if len(chosen) < 30:
+                  raise ValueError("Fechas de entrenamiento insuficientes")
+              x_parts, y_parts = [], []
+              rows = 0
+              for batch in pf.iter_batches(batch_size=BATCH, columns=[DATE,TARGET]+FEATURES):
+                  df=batch.to_pandas()
+                  dates=pd.to_datetime(df[DATE],errors="raise")
+                  picked=df.loc[dates.isin(chosen) & df[TARGET].notna()]
+                  if picked.empty:
+                      continue
+                  x_parts.append(picked[FEATURES].to_numpy(dtype=np.float32))
+                  y_parts.append(picked[TARGET].to_numpy(dtype=np.float32))
+                  rows += len(picked)
+              if not rows:
+                  raise ValueError("Muestra vacía")
+              x=np.ascontiguousarray(np.concatenate(x_parts,axis=0),dtype=np.float32)
+              y=np.concatenate(y_parts)
+              if len(y)!=rows or not np.isfinite(y).all() or np.isinf(x).any() or np.isnan(x).all(axis=1).any():
+                  raise ValueError("Datos de entrenamiento inválidos")
+              del x_parts,y_parts
+              print(f"Fechas elegibles: {len(eligible)}; seleccionadas: {len(chosen)}; filas: {rows:,}",flush=True)
+              print(f"Desde {chosen.min().date()} hasta {chosen.max().date()}; corte: {TRAIN_BEFORE.date()}",flush=True)
+              return x,y,chosen
+
+
+          def report_sof(scores,rows,dates):
+              scores=scores.sort_values("date")
+              dev=scores[scores.date<CHECK_START-pd.Timedelta(days=EMBARGO)]
+              check=scores[scores.date>=CHECK_START]
+              if (scores.date.nunique(),dev.date.nunique(),check.date.nunique())!=(403,246,142):
+                  raise ValueError("La ventana de validación no coincide con los experimentos anteriores")
+              total,development,recent=metrics(scores),metrics(dev),metrics(check)
+              if not all(np.isfinite(v) for m in (total,development,recent) for v in m.values()):
+                  raise ValueError("Métricas no finitas")
+              lines=[
+                  "# SOF · Migración de 2025 a Numerai v6",
+                  f"{rows:,} filas, {len(dates)} fechas de entrenamiento, 100 variables small, 2,000 árboles.",
+                  f"Cada tercera fecha; entrenamiento previo a {TRAIN_BEFORE.date()}; objetivo {TARGET}.",
+                  "Misma arquitectura del notebook, universo y objetivo nuevos. Semilla 42, profundidad 5, tasa .01, colsample .1.",
+                  "Validación 2019–2026: 403 fechas; desarrollo 246; comprobación 142; embargo de 105 días.",
+                  "",
+                  "| Métrica | SOF v6 total | Desarrollo | Comprobación 2024–2026 |",
+                  "|---|---:|---:|---:|",
+              ]
+              for k in ("corr","ncorr","nbmc","sharpe_nbmc","positivas_nbmc","drawdown_nbmc"):
+                  lines.append(f"| {k} | {total[k]:.6f} | {development[k]:.6f} | {recent[k]:.6f} |")
+              lines.extend(["", "### Referencia histórica de los otros modelos",
+                  "| Modelo | CORR total | NCORR total | NBMC total | NBMC comprobación |",
+                  "|---|---:|---:|---:|---:|",
+                  "| SURVIVAL | 0.010370 | 0.012655 | 0.001459 | 0.001432 |",
+                  "| P41N | 0.017336 | 0.020321 | 0.001403 | 0.002155 |",
+                  f"| SOF v6 | {total['corr']:.6f} | {total['ncorr']:.6f} | {total['nbmc']:.6f} | {recent['nbmc']:.6f} |",
+                  "",
+                  "Las referencias provienen de experimentos anteriores. No se ha estimado NMMC ni una rentabilidad de SOF.",
+                  "Validación exploratoria reutilizada, no una prueba prospectiva. Sharpe sin anualizar; ventanas solapadas.",
+                  "**No se modifica el stake ni se realizan envíos. La activación requiere aprobación separada.**"])
+              message="\n".join(lines)+"\n"
+              print(message,flush=True)
+              if os.getenv("GITHUB_STEP_SUMMARY"):
+                  with open(os.environ["GITHUB_STEP_SUMMARY"],"a",encoding="utf-8") as f:
+                      f.write(message)
+              return dict(total=total,development=development,check=recent)
+
+
+          def train_candidate(root,candidate):
+              root.mkdir(parents=True,exist_ok=True)
+              meta=json.loads(download(root,"features.json").read_text())
+              actual=[f for f in meta["feature_sets"]["small"] if f!="feature_country"]
+              if actual!=FEATURES or len(set(FEATURES))!=100 or hashlib.sha256("\n".join(FEATURES).encode()).hexdigest()!=FEATURE_DIGEST:
+                  raise ValueError("Las variables small v6 han cambiado")
+              if TARGET not in meta["targets"]:
+                  raise ValueError("El target configurado no está disponible")
+              train_path,val_path=download(root,"train.parquet"),download(root,"validation.parquet")
+              train,val=pq.ParquetFile(train_path),pq.ParquetFile(val_path)
+              for pf in (train,val):
+                  if not set([DATE,ID,TARGET]+FEATURES)<=set(pf.schema_arrow.names):
+                      raise ValueError("Columnas requeridas no disponibles")
+              if dates_in_file(val).min()-pd.Timedelta(days=EMBARGO)!=TRAIN_BEFORE:
+                  raise ValueError("Cambió la fecha de corte de entrenamiento")
+              x,y,dates=collect_sof_training(train)
+              rows=len(y)
+              model=lgb.LGBMRegressor(**PARAMS).fit(pd.DataFrame(x,columns=FEATURES),y).booster_
+              if model.feature_name()!=FEATURES or model.num_trees()!=TREES:
+                  raise ValueError("Modelo distinto de la arquitectura declarada")
+              del x,y
+              gc.collect()
+              train.close()
+              train_path.unlink()
+              frame=predict_validation(val,FEATURES,{CONTROL:model},{CONTROL:(FEATURES,TARGET,rows)})
+              val.close()
+              val_path.unlink()
+              bench=download(root,"validation_benchmark_models.parquet")
+              neutral=download(root,"validation_neutralizer.parquet")
+              scores,_=score_validation(frame,bench,neutral,[CONTROL])
+              summary=report_sof(scores,rows,dates)
+              payload=dict(schema=1,model_name="SOF",candidate="SOF-V6-J60",dataset=VERSION,
+                           feature_sha256=FEATURE_DIGEST,training_before=str(TRAIN_BEFORE.date()),
+                           training_stride=STRIDE,training_target=TARGET,sample_size=rows,n_estimators=TREES,
+                           historical_scores=summary,model=model.model_to_string())
+              with candidate.open("x",encoding="utf-8") as f:
+                  os.chmod(candidate,0o600)
+                  json.dump(payload,f,separators=(",",":"))
+              print("SOF v6 preparado para cifrar. No se ha autorizado ningún envío.",flush=True)
+
+
+          def predict_validation(pf, features, models, specs):
+              parts = []
+              evaluated = 0
+              for batch in pf.iter_batches(batch_size=BATCH, columns=[DATE, ID, TARGET] + features):
+                  df = batch.to_pandas()
+                  dates = pd.to_datetime(df[DATE], errors="raise")
+                  df = df.loc[dates.between(VAL_START, VAL_END) & df[TARGET].notna()]
+                  if df.empty:
+                      continue
+                  part = df[[DATE, ID, TARGET]].copy()
+                  part[DATE] = pd.to_datetime(part[DATE], errors="raise")
+                  for name, model in models.items():
+                      cols = specs[name][0]
+                      part[name] = model.predict(df[cols].to_numpy(dtype=np.float32), num_threads=2)
+                      if not np.isfinite(part[name]).all():
+                          raise ValueError(f"Predicciones inválidas de {name}")
+                  parts.append(part)
+                  evaluated += len(part)
+                  if len(parts) % 10 == 0:
+                      print(f"Validación: {evaluated:,} filas", flush=True)
+              if not parts:
+                  raise ValueError("Sin datos maduros en periodo fijo")
+              frame = pd.concat(parts, ignore_index=True)
+              if frame.duplicated([DATE, ID]).any():
+                  raise ValueError("IDs duplicados en validación")
+              return frame
+
+
+          def score_date(pred, target, benchmark, neutral, verify=False):
+              # All indices are sorted and identical. One least-squares solve for all
+              # vectors, using the same public primitives as the official scoring functions.
+              benchmark = benchmark.rename("__benchmark")
+              gaussian = scoring.gaussian(scoring.tie_kept_rank(pred.join(benchmark)))
+              neutralized = scoring.neutralize(gaussian, neutral)
+              p = neutralized[pred.columns]
+              b = neutralized["__benchmark"].to_numpy()
+              if not np.isfinite(b).all() or b @ b <= 1e-14:
+                  raise ValueError("Benchmark sin variación neutralizada")
+              ncorr = p.apply(lambda column: scoring.pearson_correlation(scoring.center(target), column))
+              residual = scoring.orthogonalize(p.to_numpy(), b)
+              nbmc = scoring.contribution_scores(residual, target, pred)
+              corr = scoring.numerai_corr(pred, target)
+              if verify:
+                  # Cross-check our shared projection with the official independent calls.
+                  np.testing.assert_allclose(ncorr, scoring.neutral_correlation(pred, neutral, target), rtol=1e-7, atol=1e-9)
+                  np.testing.assert_allclose(nbmc, scoring.neutral_contribution(pred, benchmark, neutral, target), rtol=1e-7, atol=1e-9)
+                  # Identical prediction and benchmark must contribute zero.
+                  same = scoring.neutral_contribution(benchmark.to_frame(), benchmark, neutral, target)
+                  np.testing.assert_allclose(same, 0., atol=1e-10)
+                  print("NCORR y NBMC verificados contra numerai-tools; benchmark contra sí mismo = 0", flush=True)
+              return corr, ncorr, nbmc
+
+
+          def score_validation(frame, bench_path, neutral_path, names):
+              benchmark = pd.read_parquet(bench_path, columns=[DATE, ID, BENCH])
+              benchmark[DATE] = pd.to_datetime(benchmark[DATE], errors="raise")
+              if benchmark.duplicated([DATE, ID]).any():
+                  raise ValueError("IDs duplicados en benchmark")
+              benchmark = benchmark.set_index([DATE, ID])[BENCH]
+              neu_file = pq.ParquetFile(neutral_path)
+              cols = [f"neutralizer_column_{i}" for i in range(300)]
+              if not set([DATE, ID] + cols) <= set(neu_file.schema_arrow.names):
+                  raise ValueError("La matriz de neutralización v6 no tiene las 300 columnas esperadas")
+              groups = frame.groupby(DATE, sort=True)
+              by_date = groups.indices
+              wanted = set(by_date)
+              seen = set()
+              results = []
+              pairwise = []
+              for i in range(neu_file.num_row_groups):
+                  # The v6 neutralizer currently stores one complete era per row group.
+                  date_column = neu_file.read_row_group(i, columns=[DATE]).to_pandas()[DATE]
+                  dates = pd.to_datetime(date_column, errors="raise").unique()
+                  if len(dates) != 1:
+                      raise ValueError("El neutralizador dejó de tener una fecha por row group")
+                  date = pd.Timestamp(dates[0])
+                  if date not in wanted:
+                      continue
+                  if date in seen:
+                      raise ValueError(f"Fecha duplicada del neutralizador: {date.date()}")
+                  seen.add(date)
+                  g = frame.iloc[by_date[date]].set_index(ID).sort_index()
+                  b = benchmark.loc[date]
+                  n = neu_file.read_row_group(i, columns=[ID] + cols).to_pandas().set_index(ID)
+                  if not b.index.is_unique or not n.index.is_unique:
+                      raise ValueError("IDs duplicados en benchmark o neutralizadores")
+                  # Preserve the same common universe for every model and metric.
+                  ids = (g.index.intersection(b.dropna().index)
+                         .intersection(n.dropna().index)).sort_values()
+                  if len(ids) < 0.95 * len(g):
+                      raise ValueError(f"Cobertura inferior a 95% en {date.date()}: {len(ids)}/{len(g)}")
+                  if len(ids) < 100:
+                      raise ValueError("Universo insuficiente")
+                  g, b, n = g.loc[ids], b.loc[ids], n.loc[ids]
+                  pred, target = g[names], g[TARGET]
+                  if not (np.isfinite(n.to_numpy()).all() and np.isfinite(b.to_numpy()).all() and np.isfinite(target.to_numpy()).all()):
+                      raise ValueError("Entradas no finitas")
+                  if pred.nunique().min() < 2 or b.nunique() < 2:
+                      raise ValueError("Predicción o benchmark constante")
+                  corr, ncorr, nbmc = score_date(pred, target, b, n, verify=not results)
+                  if not np.isfinite(np.concatenate([corr.to_numpy(), ncorr.to_numpy(), nbmc.to_numpy()])).all():
+                      raise ValueError(f"Score no finito en {date.date()}")
+                  ranks = pred.join(b.rename("__benchmark")).rank(method="average")
+                  rho = ranks.corr(method="pearson")
+                  if not np.isfinite(rho.to_numpy()).all():
+                      raise ValueError("Correlaciones no finitas")
+                  pairwise.append(rho.loc[names, names].to_numpy())
+                  for name in names:
+                      results.append(dict(date=date, modelo=name, filas=len(ids),
+                                          corr=corr[name], ncorr=ncorr[name], nbmc=nbmc[name],
+                                          rho_survival=rho.loc[name, CONTROL], rho_benchmark=rho.loc[name, "__benchmark"]))
+                  if len(seen) % 20 == 0:
+                      print(f"Scores calculados: {len(seen)}/{len(wanted)} fechas", flush=True)
+              if seen != wanted:
+                  raise ValueError(f"Faltan {len(wanted-seen)} fechas de neutralizadores")
+              return (pd.DataFrame(results).sort_values(["date", "modelo"]),
+                      pd.DataFrame(np.mean(pairwise, axis=0), index=names, columns=names))
+
+
+          def metrics(scores):
+              s = scores.sort_values("date")
+              std = s.nbmc.std(ddof=1)
+              cum = s.nbmc.cumsum()
+              return dict(corr=s["corr"].mean(),
+                          ncorr=s.ncorr.mean(), nbmc=s.nbmc.mean(),
+                          sharpe_nbmc=s.nbmc.mean()/std if std > 0 else np.nan,
+                          positivas_nbmc=(s.nbmc>0).mean(),
+                          drawdown_nbmc=(cum-cum.cummax().clip(lower=0)).min())
+
+
+          def block_ci(difference, block=13):
+              arr = np.asarray(difference, dtype=float)
+              n = len(arr)
+              if n < block * 2:
+                  return np.nan, np.nan
+              rng = np.random.default_rng(SEED)
+              starts = rng.integers(0, n-block+1, size=(2000, int(np.ceil(n/block))))
+              idx = (starts[:, :, None] + np.arange(block)).reshape(2000, -1)[:, :n]
+              return tuple(np.quantile(arr[idx].mean(axis=1), [0.025, 0.975]))
+
+
+
+          if __name__=="__main__":
+              try:
+                  base=Path(os.environ["RUNNER_TEMP"])
+                  train_candidate(base/"sof-train-data",base/"sof-candidate.json")
+              except Exception as exc:
+                  raise SystemExit(f"Error SOF: {type(exc).__name__}. Revisa la validación y el resumen.") from None
+          PY
+
+      - name: Cifrar el candidato validado
+        if: inputs.publicar
+        env:
+          MODEL_KEY: ${{ secrets.MODEL_KEY }}
+        run: |
+          python - <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import lightgbm as lgb
+          from cryptography.fernet import Fernet
+          try:
+              temp = Path(os.environ["RUNNER_TEMP"]) / "sof-candidate.json"
+              payload = temp.read_bytes()
+              bundle = json.loads(payload)
+              model = lgb.Booster(model_str=bundle["model"])
+              digest = hashlib.sha256("\n".join(model.feature_name()).encode()).hexdigest()
+              if (bundle["model_name"] != "SOF" or bundle["candidate"] != "SOF-V6-J60"
+                  or digest != "5f20aedb502b0c7b053d2c2135ba1888531afc7d77c450987cfb1d1222242091"
+                  or model.num_trees() != 2000):
+                  raise ValueError("Candidato distinto")
+              cipher = Fernet(os.environ["MODEL_KEY"].encode())
+              encrypted = cipher.encrypt(payload)
+              if cipher.decrypt(encrypted) != payload:
+                  raise ValueError("Cifrado incorrecto")
+              with Path("model-sof.enc").open("xb") as out:
+                  out.write(encrypted)
+              temp.unlink()
+              print("SOF cifrado y comprobado.")
+              digest = hashlib.sha256(encrypted).hexdigest()
+              print("SHA256 para aprobación de SOF: "+digest)
+              with open(os.environ["GITHUB_STEP_SUMMARY"],"a",encoding="utf-8") as summary:
+                  print("\n### Identificador del archivo cifrado\n",file=summary)
+                  print("`"+digest+"`",file=summary)
+                  print("\nRevisa las métricas antes de configurar SOF_APPROVED_SHA256. No se ha autorizado ningún envío.",file=summary)
+          except Exception as exc:
+              raise SystemExit(f"Error de cifrado: {type(exc).__name__}") from None
+          PY
+
+      - name: Guardar exclusivamente model-sof.enc en main
+        if: inputs.publicar
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -- model-sof.enc
+          git commit -m 'Publicar SOF migrado v6' -- model-sof.enc
+          gh auth setup-git
+          git push origin HEAD:main
+          echo "SOF cifrado publicado. P41N y SURVIVAL sin cambios; ningún envío autorizado." >> "$GITHUB_STEP_SUMMARY"
