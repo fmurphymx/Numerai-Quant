@@ -1,0 +1,550 @@
+name: Entrenar P41N - FEAT-B
+
+on:
+  workflow_dispatch:
+    inputs:
+      publicar:
+        description: 'Publicar model-p41n.enc SOLO si reproduce el candidato congelado (requiere MODEL_KEY)'
+        type: boolean
+        default: false
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: entrenar-p41n
+  cancel-in-progress: false
+
+jobs:
+  entrenar:
+    if: github.ref == 'refs/heads/main' && !github.event.repository.fork
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    env:
+      OMP_NUM_THREADS: '2'
+      OPENBLAS_NUM_THREADS: '2'
+      MKL_NUM_THREADS: '2'
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+          cache: pip
+
+      - name: Instalar dependencias
+        run: python -m pip install -r requirements.txt numerai-tools==0.7.2
+
+      - name: Comprobar publicación inicial y clave
+        if: inputs.publicar
+        env:
+          MODEL_KEY: ${{ secrets.MODEL_KEY }}
+        run: |
+          test ! -e model-p41n.enc || { echo "::error::P41N ya está publicado y congelado. No se reemplazará."; exit 1; }
+          python - <<'PY'
+          import os
+          from cryptography.fernet import Fernet
+          try:
+              Fernet(os.environ["MODEL_KEY"].encode())
+          except Exception:
+              raise SystemExit("MODEL_KEY ausente o inválida.") from None
+          PY
+
+      - name: Reproducir FEAT-B y verificar sus resultados históricos
+        run: |
+          python -u - <<'PY'
+          """Freeze and reproduce the historical P41N 1M-FEAT-B experiment."""
+          import gc
+          import hashlib
+          import json
+          import os
+          import shutil
+          from pathlib import Path
+
+          import lightgbm as lgb
+          import numpy as np
+          import pandas as pd
+          import pyarrow.parquet as pq
+          from numerapi import NumerAPI
+          from numerai_tools import scoring
+
+          VERSION = "v6.0"
+          DATE, ID, TARGET = "date", "numerai_ticker", "target_jupiter_60"
+          TARGETS = [TARGET]
+          BENCH = "lgbm_jupiter_60"
+          SEED, FEATURE_SEED, BATCH, EMBARGO = 42, 731, 65536, 105
+          TRAIN_BEFORE = pd.Timestamp("2018-09-21")
+          VAL_START = pd.Timestamp("2019-01-04")
+          VAL_END = pd.Timestamp("2026-09-18")
+          CHECK_START = pd.Timestamp("2024-01-01")
+          CONTROL = "P41N"
+          SAMPLE_SIZE = 1_000_000
+          TREES = 300
+          PARAMS = dict(
+              objective="regression", learning_rate=0.05,
+              max_depth=5, num_leaves=31, min_child_samples=100,
+              colsample_bytree=0.3, reg_lambda=1.0,
+              random_state=SEED, n_jobs=2, verbosity=-1, n_estimators=TREES,
+          )
+
+
+          FEATURES = ['feature_agility_44',
+           'feature_charisma_102',
+           'feature_charisma_108',
+           'feature_charisma_110',
+           'feature_charisma_116',
+           'feature_charisma_124',
+           'feature_charisma_136',
+           'feature_charisma_139',
+           'feature_charisma_152',
+           'feature_charisma_22',
+           'feature_charisma_34',
+           'feature_charisma_40',
+           'feature_charisma_44',
+           'feature_charisma_65',
+           'feature_charisma_89',
+           'feature_constitution_1',
+           'feature_constitution_104',
+           'feature_constitution_105',
+           'feature_constitution_110',
+           'feature_constitution_130',
+           'feature_constitution_136',
+           'feature_constitution_140',
+           'feature_constitution_142',
+           'feature_constitution_146',
+           'feature_constitution_151',
+           'feature_constitution_153',
+           'feature_constitution_154',
+           'feature_constitution_162',
+           'feature_constitution_179',
+           'feature_constitution_190',
+           'feature_constitution_204',
+           'feature_constitution_206',
+           'feature_constitution_219',
+           'feature_constitution_223',
+           'feature_constitution_231',
+           'feature_constitution_237',
+           'feature_constitution_267',
+           'feature_constitution_271',
+           'feature_constitution_291',
+           'feature_constitution_295',
+           'feature_constitution_30',
+           'feature_constitution_307',
+           'feature_constitution_326',
+           'feature_constitution_36',
+           'feature_constitution_4',
+           'feature_constitution_59',
+           'feature_constitution_61',
+           'feature_constitution_68',
+           'feature_constitution_7',
+           'feature_constitution_75',
+           'feature_constitution_77',
+           'feature_constitution_78',
+           'feature_constitution_79',
+           'feature_constitution_8',
+           'feature_constitution_81',
+           'feature_constitution_89',
+           'feature_constitution_9',
+           'feature_dexterity_10',
+           'feature_dexterity_101',
+           'feature_dexterity_13',
+           'feature_dexterity_35',
+           'feature_dexterity_37',
+           'feature_dexterity_43',
+           'feature_dexterity_61',
+           'feature_dexterity_71',
+           'feature_dexterity_73',
+           'feature_endurance_15',
+           'feature_endurance_29',
+           'feature_endurance_33',
+           'feature_endurance_67',
+           'feature_intelligence_16',
+           'feature_intelligence_20',
+           'feature_intelligence_31',
+           'feature_intelligence_39',
+           'feature_intelligence_43',
+           'feature_intelligence_45',
+           'feature_intelligence_57',
+           'feature_intelligence_58',
+           'feature_strength_10',
+           'feature_strength_22',
+           'feature_strength_32',
+           'feature_strength_57',
+           'feature_strength_63',
+           'feature_strength_73',
+           'feature_strength_85',
+           'feature_strength_93',
+           'feature_wisdom_104',
+           'feature_wisdom_14',
+           'feature_wisdom_20',
+           'feature_wisdom_36',
+           'feature_wisdom_38',
+           'feature_wisdom_4',
+           'feature_wisdom_42',
+           'feature_wisdom_47',
+           'feature_wisdom_60',
+           'feature_wisdom_63',
+           'feature_wisdom_69',
+           'feature_wisdom_79',
+           'feature_wisdom_81',
+           'feature_wisdom_95']
+          FEATURE_DIGEST = "039754504c9d56592fd78321c2d7a6de8ef63e6df91c41b44f7d1da742c83702"
+          EXPECTED_ELIGIBLE = 4_233_842
+          EXPECTED = dict(corr=.017336, ncorr=.020321, nbmc=.001403, nbmc_dev=.001473, nbmc_check=.002155)
+          TOLERANCE = .000005
+
+          def download(root, name):
+              path = root / name
+              if not path.exists():
+                  try:
+                      NumerAPI(show_progress_bars=False).download_dataset(f"{VERSION}/{name}", str(path))
+                  except Exception as exc:
+                      path.unlink(missing_ok=True)
+                      raise RuntimeError(f"No se descargó {name}: {type(exc).__name__}") from None
+              print(f"{name}: {path.stat().st_size/1e9:.2f} GB", flush=True)
+              return path
+
+
+          def dates_in_file(pf):
+              result = set()
+              for batch in pf.iter_batches(batch_size=BATCH, columns=[DATE]):
+                  result.update(pd.to_datetime(batch.to_pandas()[DATE], errors="raise").dropna().unique())
+              if not result:
+                  raise ValueError("Sin fechas de validación")
+              return pd.DatetimeIndex(sorted(result))
+
+
+          def choose_rows(pf):
+              # Reproduce the previous experiment's uniform priorities in physical row order.
+              candidates, priorities = [], []
+              rng = np.random.default_rng(SEED)
+              offset = 0
+              for batch in pf.iter_batches(batch_size=BATCH, columns=[DATE, TARGET]):
+                  df = batch.to_pandas()
+                  mask = (pd.to_datetime(df[DATE], errors="raise") < TRAIN_BEFORE) & df[TARGET].notna()
+                  idx = np.flatnonzero(mask.to_numpy()) + offset
+                  candidates.append(idx)
+                  priorities.append(rng.random(len(idx)))
+                  offset += len(df)
+              idx = np.concatenate(candidates)
+              priority = np.concatenate(priorities)
+              if len(idx) < SAMPLE_SIZE:
+                  raise ValueError("No hay suficientes filas elegibles")
+              ordered = idx[np.argsort(priority, kind="stable")[:SAMPLE_SIZE]]
+              print(f"Filas elegibles: {len(idx):,}; muestra común: {len(ordered):,}", flush=True)
+              return ordered, len(idx)
+
+
+          def collect_training(pf, features, root):
+              chosen, seen = choose_rows(pf)
+              # Store only the selected rows, ordered by the same random priorities.
+              n = len(chosen)
+              x = np.memmap(root / "x.bin", mode="w+", dtype=np.float32, shape=(n, len(features)))
+              y = np.empty((n, len(TARGETS)), dtype=np.float32)
+              destinations = np.argsort(chosen)
+              source = chosen[destinations]
+              offset, copied = 0, 0
+              for batch in pf.iter_batches(batch_size=BATCH, columns=TARGETS + features):
+                  end = offset + batch.num_rows
+                  lo, hi = np.searchsorted(source, [offset, end])
+                  if hi > lo:
+                      df = batch.take(source[lo:hi] - offset).to_pandas()
+                      dest = destinations[lo:hi]
+                      x[dest] = df[features].to_numpy(dtype=np.float32)
+                      y[dest] = df[TARGETS].to_numpy(dtype=np.float32)
+                      copied += len(dest)
+                  offset = end
+              if copied != n or not np.isfinite(y[:, 0]).all():
+                  raise ValueError("Muestra o target principal inválidos")
+              x.flush()
+              return x, y, seen
+
+
+          def predict_validation(pf, features, models, specs):
+              parts = []
+              evaluated = 0
+              for batch in pf.iter_batches(batch_size=BATCH, columns=[DATE, ID, TARGET] + features):
+                  df = batch.to_pandas()
+                  dates = pd.to_datetime(df[DATE], errors="raise")
+                  df = df.loc[dates.between(VAL_START, VAL_END) & df[TARGET].notna()]
+                  if df.empty:
+                      continue
+                  part = df[[DATE, ID, TARGET]].copy()
+                  part[DATE] = pd.to_datetime(part[DATE], errors="raise")
+                  for name, model in models.items():
+                      cols = specs[name][0]
+                      part[name] = model.predict(df[cols].to_numpy(dtype=np.float32), num_threads=2)
+                      if not np.isfinite(part[name]).all():
+                          raise ValueError(f"Predicciones inválidas de {name}")
+                  parts.append(part)
+                  evaluated += len(part)
+                  if len(parts) % 10 == 0:
+                      print(f"Validación: {evaluated:,} filas", flush=True)
+              if not parts:
+                  raise ValueError("Sin datos maduros en periodo fijo")
+              frame = pd.concat(parts, ignore_index=True)
+              if frame.duplicated([DATE, ID]).any():
+                  raise ValueError("IDs duplicados en validación")
+              return frame
+
+
+          def score_date(pred, target, benchmark, neutral, verify=False):
+              # All indices are sorted and identical. One least-squares solve for all
+              # vectors, using the same public primitives as the official scoring functions.
+              benchmark = benchmark.rename("__benchmark")
+              gaussian = scoring.gaussian(scoring.tie_kept_rank(pred.join(benchmark)))
+              neutralized = scoring.neutralize(gaussian, neutral)
+              p = neutralized[pred.columns]
+              b = neutralized["__benchmark"].to_numpy()
+              if not np.isfinite(b).all() or b @ b <= 1e-14:
+                  raise ValueError("Benchmark sin variación neutralizada")
+              ncorr = p.apply(lambda column: scoring.pearson_correlation(scoring.center(target), column))
+              residual = scoring.orthogonalize(p.to_numpy(), b)
+              nbmc = scoring.contribution_scores(residual, target, pred)
+              corr = scoring.numerai_corr(pred, target)
+              if verify:
+                  # Cross-check our shared projection with the official independent calls.
+                  np.testing.assert_allclose(ncorr, scoring.neutral_correlation(pred, neutral, target), rtol=1e-7, atol=1e-9)
+                  np.testing.assert_allclose(nbmc, scoring.neutral_contribution(pred, benchmark, neutral, target), rtol=1e-7, atol=1e-9)
+                  # Identical prediction and benchmark must contribute zero.
+                  same = scoring.neutral_contribution(benchmark.to_frame(), benchmark, neutral, target)
+                  np.testing.assert_allclose(same, 0., atol=1e-10)
+                  print("NCORR y NBMC verificados contra numerai-tools; benchmark contra sí mismo = 0", flush=True)
+              return corr, ncorr, nbmc
+
+
+          def score_validation(frame, bench_path, neutral_path, names):
+              benchmark = pd.read_parquet(bench_path, columns=[DATE, ID, BENCH])
+              benchmark[DATE] = pd.to_datetime(benchmark[DATE], errors="raise")
+              if benchmark.duplicated([DATE, ID]).any():
+                  raise ValueError("IDs duplicados en benchmark")
+              benchmark = benchmark.set_index([DATE, ID])[BENCH]
+              neu_file = pq.ParquetFile(neutral_path)
+              cols = [f"neutralizer_column_{i}" for i in range(300)]
+              if not set([DATE, ID] + cols) <= set(neu_file.schema_arrow.names):
+                  raise ValueError("La matriz de neutralización v6 no tiene las 300 columnas esperadas")
+              groups = frame.groupby(DATE, sort=True)
+              by_date = groups.indices
+              wanted = set(by_date)
+              seen = set()
+              results = []
+              pairwise = []
+              for i in range(neu_file.num_row_groups):
+                  # The v6 neutralizer currently stores one complete era per row group.
+                  date_column = neu_file.read_row_group(i, columns=[DATE]).to_pandas()[DATE]
+                  dates = pd.to_datetime(date_column, errors="raise").unique()
+                  if len(dates) != 1:
+                      raise ValueError("El neutralizador dejó de tener una fecha por row group")
+                  date = pd.Timestamp(dates[0])
+                  if date not in wanted:
+                      continue
+                  if date in seen:
+                      raise ValueError(f"Fecha duplicada del neutralizador: {date.date()}")
+                  seen.add(date)
+                  g = frame.iloc[by_date[date]].set_index(ID).sort_index()
+                  b = benchmark.loc[date]
+                  n = neu_file.read_row_group(i, columns=[ID] + cols).to_pandas().set_index(ID)
+                  if not b.index.is_unique or not n.index.is_unique:
+                      raise ValueError("IDs duplicados en benchmark o neutralizadores")
+                  # Preserve the same common universe for every model and metric.
+                  ids = (g.index.intersection(b.dropna().index)
+                         .intersection(n.dropna().index)).sort_values()
+                  if len(ids) < 0.95 * len(g):
+                      raise ValueError(f"Cobertura inferior a 95% en {date.date()}: {len(ids)}/{len(g)}")
+                  if len(ids) < 100:
+                      raise ValueError("Universo insuficiente")
+                  g, b, n = g.loc[ids], b.loc[ids], n.loc[ids]
+                  pred, target = g[names], g[TARGET]
+                  if not (np.isfinite(n.to_numpy()).all() and np.isfinite(b.to_numpy()).all() and np.isfinite(target.to_numpy()).all()):
+                      raise ValueError("Entradas no finitas")
+                  if pred.nunique().min() < 2 or b.nunique() < 2:
+                      raise ValueError("Predicción o benchmark constante")
+                  corr, ncorr, nbmc = score_date(pred, target, b, n, verify=not results)
+                  if not np.isfinite(np.concatenate([corr.to_numpy(), ncorr.to_numpy(), nbmc.to_numpy()])).all():
+                      raise ValueError(f"Score no finito en {date.date()}")
+                  ranks = pred.join(b.rename("__benchmark")).rank(method="average")
+                  rho = ranks.corr(method="pearson")
+                  if not np.isfinite(rho.to_numpy()).all():
+                      raise ValueError("Correlaciones no finitas")
+                  pairwise.append(rho.loc[names, names].to_numpy())
+                  for name in names:
+                      results.append(dict(date=date, modelo=name, filas=len(ids),
+                                          corr=corr[name], ncorr=ncorr[name], nbmc=nbmc[name],
+                                          rho_survival=rho.loc[name, CONTROL], rho_benchmark=rho.loc[name, "__benchmark"]))
+                  if len(seen) % 20 == 0:
+                      print(f"Scores calculados: {len(seen)}/{len(wanted)} fechas", flush=True)
+              if seen != wanted:
+                  raise ValueError(f"Faltan {len(wanted-seen)} fechas de neutralizadores")
+              return (pd.DataFrame(results).sort_values(["date", "modelo"]),
+                      pd.DataFrame(np.mean(pairwise, axis=0), index=names, columns=names))
+
+
+          def metrics(scores):
+              s = scores.sort_values("date")
+              std = s.nbmc.std(ddof=1)
+              cum = s.nbmc.cumsum()
+              return dict(corr=s["corr"].mean(),
+                          ncorr=s.ncorr.mean(), nbmc=s.nbmc.mean(),
+                          sharpe_nbmc=s.nbmc.mean()/std if std > 0 else np.nan,
+                          positivas_nbmc=(s.nbmc>0).mean(),
+                          drawdown_nbmc=(cum-cum.cummax().clip(lower=0)).min())
+
+
+          def block_ci(difference, block=13):
+              arr = np.asarray(difference, dtype=float)
+              n = len(arr)
+              if n < block * 2:
+                  return np.nan, np.nan
+              rng = np.random.default_rng(SEED)
+              starts = rng.integers(0, n-block+1, size=(2000, int(np.ceil(n/block))))
+              idx = (starts[:, :, None] + np.arange(block)).reshape(2000, -1)[:, :n]
+              return tuple(np.quantile(arr[idx].mean(axis=1), [0.025, 0.975]))
+
+
+
+          def verify_reference(scores, seen):
+              dev = scores.loc[scores.date < CHECK_START - pd.Timedelta(days=EMBARGO)]
+              check = scores.loc[scores.date >= CHECK_START]
+              summary = {
+                  "corr": float(scores["corr"].mean()),
+                  "ncorr": float(scores.ncorr.mean()),
+                  "nbmc": float(scores.nbmc.mean()),
+                  "nbmc_dev": float(dev.nbmc.mean()),
+                  "nbmc_check": float(check.nbmc.mean()),
+              }
+              dates = (scores.date.nunique(), dev.date.nunique(), check.date.nunique())
+              lines = [
+                  "# P41N · Reproducción del candidato 1M-FEAT-B",
+                  f"Datos elegibles: {seen:,}; muestra: {SAMPLE_SIZE:,}; variables: {len(FEATURES)}; árboles: {TREES}.",
+                  f"Fechas evaluadas: {dates[0]} (desarrollo: {dates[1]}; comprobación: {dates[2]}).",
+                  "Entrenamiento histórico congelado; no se utilizan las fechas de validación para ajustar el modelo.",
+                  "",
+                  "| Métrica | Referencia del experimento | Resultado | Diferencia |",
+                  "|---|---:|---:|---:|",
+              ]
+              for key, expected in EXPECTED.items():
+                  val = summary[key]
+                  lines.append(f"| {key} | {expected:.6f} | {val:.6f} | {val-expected:+.6f} |")
+              ok = (seen == EXPECTED_ELIGIBLE and dates == (403, 246, 142)
+                    and all(np.isfinite(summary[k]) and abs(summary[k]-v) <= TOLERANCE for k,v in EXPECTED.items()))
+              lines.extend(["", "**Reproducción correcta.**" if ok else "**Reproducción distinta: publicación bloqueada.**",
+                            "El histórico se reutilizó para seleccionar el candidato. NMMC no disponible; no estima ganancias.",
+                            "SOF y SURVIVAL no se modifican. No se realizan envíos."])
+              text = "\n".join(lines) + "\n"
+              print(text, flush=True)
+              if os.getenv("GITHUB_STEP_SUMMARY"):
+                  with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
+                      f.write(text)
+              if not ok:
+                  raise ValueError("El resultado ya no reproduce el candidato de referencia")
+              return summary
+
+
+          def train_candidate(root, candidate):
+              root.mkdir(parents=True, exist_ok=True)
+              meta = json.loads(download(root, "features.json").read_text())
+              small = [f for f in meta["feature_sets"]["small"] if f != "feature_country"]
+              pool = sorted(set(meta["feature_sets"]["medium"]) - set(small) - {"feature_country"})
+              regenerated = sorted(np.random.default_rng(FEATURE_SEED).permutation(pool)[:200].tolist()[100:])
+              if regenerated != FEATURES or len(set(FEATURES)) != 100:
+                  raise ValueError("Las variables de FEAT-B cambiaron")
+              if hashlib.sha256("\n".join(FEATURES).encode()).hexdigest() != FEATURE_DIGEST:
+                  raise ValueError("Huella incorrecta de variables")
+              train_path, val_path = download(root, "train.parquet"), download(root, "validation.parquet")
+              train, val = pq.ParquetFile(train_path), pq.ParquetFile(val_path)
+              for pf in (train,val):
+                  if not set([DATE, ID, TARGET] + FEATURES) <= set(pf.schema_arrow.names):
+                      raise ValueError("Columnas requeridas no disponibles")
+              if dates_in_file(val).min() - pd.Timedelta(days=EMBARGO) != TRAIN_BEFORE:
+                  raise ValueError("Cambió la fecha de inicio de validación")
+              x,y,seen = collect_training(train, FEATURES, root)
+              if seen != EXPECTED_ELIGIBLE or not np.isfinite(y).all():
+                  raise ValueError("Cambió el conjunto de entrenamiento")
+              # Identical row order and C-contiguous float32 inputs to the experiment.
+              sample = pd.DataFrame(np.array(x, dtype=np.float32, order="C", copy=True), columns=FEATURES)
+              model = lgb.LGBMRegressor(**PARAMS).fit(sample,y[:,0]).booster_
+              if model.feature_name() != FEATURES or model.num_trees() != TREES:
+                  raise ValueError("Modelo distinto de la especificación")
+              del sample,x,y
+              gc.collect()
+              (root/"x.bin").unlink()
+              train.close()
+              train_path.unlink()
+              specs = {CONTROL:(FEATURES,TARGET,SAMPLE_SIZE)}
+              frame = predict_validation(val, FEATURES, {CONTROL:model}, specs)
+              val.close()
+              val_path.unlink()
+              bench = download(root, "validation_benchmark_models.parquet")
+              neutral = download(root, "validation_neutralizer.parquet")
+              scores,_ = score_validation(frame,bench,neutral,[CONTROL])
+              scores = scores.loc[scores.modelo == CONTROL]
+              summary = verify_reference(scores,seen)
+              payload = dict(schema=1, model_name="P41N", candidate="1M-FEAT-B", dataset=VERSION,
+                             feature_sha256=FEATURE_DIGEST, training_before=str(TRAIN_BEFORE.date()),
+                             sample_size=SAMPLE_SIZE, n_estimators=TREES, historical_scores=summary,
+                             model=model.model_to_string())
+              # Plaintext is confined to the temporary runner, never committed or uploaded.
+              with candidate.open("x", encoding="utf-8") as f:
+                  os.chmod(candidate, 0o600)
+                  json.dump(payload,f,separators=(",",":"))
+              print("Candidato verificado; listo para cifrar si se solicitó publicar.", flush=True)
+
+
+          if __name__ == "__main__":
+              try:
+                  base=Path(os.environ["RUNNER_TEMP"])
+                  train_candidate(base/"p41n-train-data",base/"p41n-candidate.json")
+              except Exception as exc:
+                  # Avoid exception payloads with presigned URLs or API responses.
+                  raise SystemExit(f"Error de entrenamiento: {type(exc).__name__}. Revisa los controles del resumen.") from None
+          PY
+
+      - name: Cifrar el candidato validado
+        if: inputs.publicar
+        env:
+          MODEL_KEY: ${{ secrets.MODEL_KEY }}
+        run: |
+          python - <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import lightgbm as lgb
+          from cryptography.fernet import Fernet
+          try:
+              temp = Path(os.environ["RUNNER_TEMP"]) / "p41n-candidate.json"
+              payload = temp.read_bytes()
+              bundle = json.loads(payload)
+              model = lgb.Booster(model_str=bundle["model"])
+              digest = hashlib.sha256("\n".join(model.feature_name()).encode()).hexdigest()
+              if (bundle["model_name"] != "P41N" or bundle["candidate"] != "1M-FEAT-B"
+                  or digest != "039754504c9d56592fd78321c2d7a6de8ef63e6df91c41b44f7d1da742c83702"
+                  or model.num_trees() != 300):
+                  raise ValueError("Candidato distinto")
+              cipher = Fernet(os.environ["MODEL_KEY"].encode())
+              encrypted = cipher.encrypt(payload)
+              if cipher.decrypt(encrypted) != payload:
+                  raise ValueError("Cifrado incorrecto")
+              with Path("model-p41n.enc").open("xb") as out:
+                  out.write(encrypted)
+              temp.unlink()
+              print("P41N cifrado y comprobado.")
+          except Exception as exc:
+              raise SystemExit(f"Error de cifrado: {type(exc).__name__}") from None
+          PY
+
+      - name: Guardar exclusivamente model-p41n.enc en main
+        if: inputs.publicar
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -- model-p41n.enc
+          git commit -m 'Publicar P41N congelado FEAT-B' -- model-p41n.enc
+          gh auth setup-git
+          git push origin HEAD:main
+          echo "P41N publicado. SURVIVAL y SOF sin cambios." >> "$GITHUB_STEP_SUMMARY"

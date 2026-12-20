@@ -1,0 +1,320 @@
+name: Numerai P41N
+
+on:
+  workflow_dispatch:
+    inputs:
+      modo:
+        description: 'Acción exclusiva para P41N'
+        required: true
+        type: choice
+        default: Verificar sin enviar
+        options:
+          - Verificar sin enviar
+          - Simular sin cuenta
+          - Enviar a P41N
+  schedule:
+    - cron: '12,27,47 12 * * 2-6'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: numerai-p41n
+  cancel-in-progress: false
+
+jobs:
+  predict:
+    if: github.ref == 'refs/heads/main' && !github.event.repository.fork && (github.event_name == 'workflow_dispatch' || vars.ENABLE_P41N_SUBMISSIONS == 'true')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      OMP_NUM_THREADS: '2'
+      OPENBLAS_NUM_THREADS: '2'
+      MKL_NUM_THREADS: '2'
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+          cache: pip
+
+      - name: Comprobar interruptor de envíos manuales
+        if: inputs.modo == 'Enviar a P41N' && vars.ENABLE_P41N_SUBMISSIONS != 'true'
+        run: |
+          echo "::error::P41N desactivado. Primero verifica la simulación y después activa ENABLE_P41N_SUBMISSIONS."
+          exit 1
+
+      - name: Preparar P41N y ejecutar pruebas aisladas
+        run: |
+          python -m pip install -r requirements.txt
+          test -s model-p41n.enc
+          cat > "$RUNNER_TEMP/predict_p41n.py" <<'PY'
+          """Frozen 1M-FEAT-B submission runner. Never submits to a different model."""
+          import argparse
+          import hashlib
+          import json
+          import logging
+          import os
+          import tempfile
+          import time
+          from decimal import Decimal
+          from pathlib import Path
+
+          import lightgbm as lgb
+          import numpy as np
+          import pandas as pd
+          from cryptography.fernet import Fernet
+          from numerapi import NumerAPI
+
+          MODEL_NAME = "P41N"
+          VERSION = "v6.0"
+          ID = "numerai_ticker"
+          FEATURE_DIGEST = "039754504c9d56592fd78321c2d7a6de8ef63e6df91c41b44f7d1da742c83702"
+          MODEL_FILE = Path("model-p41n.enc")
+          # Do not log API responses or presigned download URLs from public Actions.
+          logging.getLogger("numerapi").setLevel(logging.CRITICAL)
+
+
+          def load_model(path=MODEL_FILE):
+              raw = Fernet(os.environ["MODEL_KEY"].encode()).decrypt(path.read_bytes())
+              payload = json.loads(raw)
+              expected = dict(schema=1, model_name=MODEL_NAME, candidate="1M-FEAT-B", dataset=VERSION,
+                              feature_sha256=FEATURE_DIGEST, training_before="2018-09-21",
+                              sample_size=1_000_000, n_estimators=300)
+              if any(payload.get(k) != v for k,v in expected.items()):
+                  raise ValueError("El archivo no pertenece al P41N congelado")
+              model = lgb.Booster(model_str=payload["model"])
+              cols = model.feature_name()
+              if (len(cols) != 100 or len(set(cols)) != 100 or model.num_trees() != 300
+                  or hashlib.sha256("\n".join(cols).encode()).hexdigest() != FEATURE_DIGEST):
+                  raise ValueError("Modelo o variables distintos al candidato")
+              print("P41N · 1M-FEAT-B descifrado y verificado.")
+              return model
+
+
+          def get_model(api):
+              if api.tournament_id != 8:
+                  raise ValueError("No es Numerai Classic")
+              models = api.get_models()
+              matches = [(name, mid) for name,mid in models.items() if name.upper() == MODEL_NAME]
+              if len(matches) != 1 or not matches[0][1]:
+                  raise ValueError("No se identificó exactamente P41N")
+              name, mid = matches[0]
+              if any(other_id == mid for other, other_id in models.items() if other != name):
+                  raise ValueError("ID compartido con otro modelo; envío bloqueado")
+              return name, mid
+
+
+          def ensure_zero_stake(api, name):
+              # Prospective validation only. This is a read operation, not a stake mutation.
+              stake = api.stake_get(name)
+              if stake is not None and Decimal(str(stake)) != Decimal("0"):
+                  raise RuntimeError("P41N tiene stake distinto de cero; envío bloqueado")
+              print("P41N verificado sin stake activo.")
+
+
+          def submissions(api, num, model_id):
+              # The selected-only helper hides pending submissions; inspect all records to
+              # avoid duplicating a request that has not yet been selected.
+              query = """query($modelId: String) {
+                model(modelId: $modelId) {
+                  submissions {
+                    filename selected
+                    round { tournament number }
+                  }
+                }
+              }"""
+              result = api.raw_query(query, {"modelId": model_id}, authorization=True)
+              items = result["data"]["model"]["submissions"]
+              if not isinstance(items,list):
+                  raise ValueError("Consulta de envíos inválida")
+              return [s for s in items if s["round"]["tournament"] == api.tournament_id
+                      and s["round"]["number"] == num]
+
+
+          def predict(model, path):
+              cols = model.feature_name()
+              frame = pd.read_parquet(path, columns=[ID]+cols).set_index(ID)
+              if frame.empty or not frame.index.is_unique or frame.index.hasnans:
+                  raise ValueError("IDs inválidos")
+              x = frame[cols].astype("float32")
+              if np.isinf(x.to_numpy()).any() or x.isna().all(axis=1).any():
+                  raise ValueError("Datos inválidos")
+              raw = pd.Series(model.predict(x,num_threads=2), index=x.index, name="prediction")
+              if not np.isfinite(raw).all() or raw.nunique()<2:
+                  raise ValueError("Predicciones inválidas")
+              pred = raw.rank(pct=True,method="average").to_frame()
+              if not pred.prediction.between(0,1,inclusive="both").all():
+                  raise ValueError("Rangos inválidos")
+              return pred
+
+
+          def summary(message):
+              print(message, flush=True)
+              if os.getenv("GITHUB_STEP_SUMMARY"):
+                  with open(os.environ["GITHUB_STEP_SUMMARY"],"a",encoding="utf-8") as f:
+                      print(message,file=f)
+
+
+          def run(api, model, mode):
+              if mode not in {"simulate","check","send"}:
+                  raise ValueError("Modo desconocido")
+              send = mode == "send"
+              if send and os.getenv("ENABLE_P41N_SUBMISSIONS") != "true":
+                  raise ValueError("Envíos P41N deshabilitados")
+              name = model_id = None
+              if mode != "simulate":
+                  name, model_id = get_model(api)
+                  ensure_zero_stake(api,name)
+                  print("Autenticación correcta: P41N.")
+              if send and not api.check_round_open():
+                  summary("P41N · Sin ronda abierta; no se envió nada.")
+                  return
+              num = api.get_current_round()
+              if not isinstance(num,int) or num<=0:
+                  raise RuntimeError("No hay ronda actual")
+              if mode != "simulate":
+                  existing = submissions(api,num,model_id)
+                  print("Consulta de envíos correcta.")
+                  if send and existing:
+                      status = "seleccionado" if any(s["selected"] for s in existing) else "preexistente, pendiente o no seleccionado"
+                      summary(f"P41N · Ronda {num} · Envío {status}; se conserva.")
+                      return
+              with tempfile.TemporaryDirectory() as tmp:
+                  live = Path(tmp)/"live.parquet"
+                  api.download_dataset(f"{VERSION}/live.parquet",dest_path=str(live),round_num=num)
+                  pred = predict(model,live)
+                  print(f"Ronda {num} · {len(pred):,} predicciones verificadas.")
+                  print(f"Rangos: mín. {pred.prediction.min():.6f}, máx. {pred.prediction.max():.6f}, media {pred.prediction.mean():.6f}.")
+                  if not send:
+                      summary(f"P41N · Ronda {num} · {len(pred):,} predicciones verificadas. Simulación sin envío.")
+                      return
+                  csv = Path(tmp)/"submission.csv"
+                  pred.to_csv(csv)
+                  # Recheck identity, stake, round and duplicates immediately before upload.
+                  if get_model(api) != (name,model_id):
+                      raise ValueError("Cambió el identificador")
+                  ensure_zero_stake(api,name)
+                  if not api.check_round_open() or api.get_current_round() != num:
+                      raise RuntimeError("Ronda cerrada o distinta")
+                  if submissions(api,num,model_id):
+                      summary(f"P41N · Ronda {num} · Se conserva un envío preexistente.")
+                      return
+                  if not api.upload_predictions(str(csv),model_id=model_id):
+                      raise RuntimeError("No se recibió ID de envío")
+              for pause in (0,10,20,30):
+                  time.sleep(pause)
+                  try:
+                      if any(s["selected"] for s in submissions(api,num,model_id)):
+                          summary(f"P41N · Ronda {num} · Envío seleccionado por Numerai.")
+                          return
+                  except Exception:
+                      pass
+              message=f"P41N · Ronda {num} · Solicitud recibida; selección sin confirmar. Revisa Submissions antes de reintentar."
+              print("::warning::"+message)
+              summary(message)
+
+
+          def selftest():
+              """Exercise exact model selection and the fail-closed boundaries without networking."""
+              from unittest.mock import Mock,patch
+              from types import SimpleNamespace
+              from decimal import Decimal
+              api=Mock()
+              api.tournament_id=8
+              api.get_models.return_value={"P41N":"p","SOF":"s","SURVIVAL":"v","PHOBOS":"o"}
+              api.stake_get.return_value=Decimal("0")
+              api.check_round_open.return_value=True
+              api.get_current_round.return_value=123
+              api.raw_query.return_value={"data":{"model":{"submissions":[]}}}
+              api.upload_predictions.return_value="demo"
+              good=pd.DataFrame({"prediction":[0.5,1.]},index=pd.Index(["a","b"],name=ID))
+              with patch.dict(os.environ,ENABLE_P41N_SUBMISSIONS="true"):
+                  for mode in ("simulate","check"):
+                      with patch(__name__+".predict",return_value=good):
+                          run(api,Mock(),mode)
+                      api.upload_predictions.assert_not_called()
+                  api.get_models.return_value={"SOF":"s","SURVIVAL":"v"}
+                  try: run(api,Mock(),"send")
+                  except ValueError: pass
+                  else: raise AssertionError("No protegió otros modelos")
+                  api.upload_predictions.assert_not_called()
+                  api.get_models.return_value={"P41N":"p","SOF":"p"}
+                  try: run(api,Mock(),"send")
+                  except ValueError: pass
+                  else: raise AssertionError("No protegió ID compartido")
+                  api.get_models.return_value={"P41N":"p","SOF":"s"}
+                  api.stake_get.return_value=Decimal("1")
+                  try: run(api,Mock(),"send")
+                  except RuntimeError: pass
+                  else: raise AssertionError("No protegió stake activo")
+                  api.stake_get.return_value=Decimal("0")
+                  api.raw_query.return_value={"data":{"model":{"submissions":[
+                              {"selected":False,"round":{"tournament":8,"number":123}}]}}}
+                  run(api,Mock(),"send")
+                  api.upload_predictions.assert_not_called()
+                  api.raw_query.return_value={"data":{"model":{"submissions":[]}}}
+                  api.get_current_round.side_effect=[123,124]
+                  with patch(__name__+".predict",return_value=good):
+                      try: run(api,Mock(),"send")
+                      except RuntimeError: pass
+                      else: raise AssertionError("No detectó cambio de ronda")
+                  api.upload_predictions.assert_not_called()
+                  api.get_current_round.side_effect=None
+                  def upload(path,model_id):
+                      assert model_id=="p" and list(pd.read_csv(path).columns)==[ID,"prediction"]
+                      api.raw_query.return_value={"data":{"model":{"submissions":[
+                          {"selected":True,"round":{"tournament":8,"number":123}}]}}}
+                      return "demo"
+                  api.upload_predictions.side_effect=upload
+                  with patch(__name__+".predict",return_value=good),patch("time.sleep"):
+                      run(api,Mock(),"send")
+                  assert api.upload_predictions.call_count==1
+                  with patch.dict(os.environ,ENABLE_P41N_SUBMISSIONS="false"):
+                      try: run(api,Mock(),"send")
+                      except ValueError: pass
+                      else: raise AssertionError("No respetó el interruptor")
+                  assert api.upload_predictions.call_count==1
+              print("Pruebas de aislamiento y envío simulado correctas.")
+
+
+          if __name__=="__main__":
+              parser=argparse.ArgumentParser()
+              parser.add_argument("mode",choices=["simulate","check","send","selftest"])
+              arg=parser.parse_args().mode
+              try:
+                  if arg=="selftest":
+                      # Tests exercise only mocked APIs and must not add simulated summaries.
+                      os.environ.pop("GITHUB_STEP_SUMMARY",None)
+                      selftest()
+                  else:
+                      run(NumerAPI(show_progress_bars=False),load_model(),arg)
+              except Exception as exc:
+                  raise SystemExit(f"Error P41N: {type(exc).__name__}. Revisa el modelo, permisos, estado de ronda y stake; no publiques credenciales.") from None
+          PY
+          python "$RUNNER_TEMP/predict_p41n.py" selftest
+
+      - name: Simular sin cuenta
+        if: github.event_name == 'workflow_dispatch' && inputs.modo == 'Simular sin cuenta'
+        env:
+          MODEL_KEY: ${{ secrets.MODEL_KEY }}
+        run: python "$RUNNER_TEMP/predict_p41n.py" simulate
+
+      - name: Verificar cuenta y modelo P41N sin enviar
+        if: github.event_name == 'workflow_dispatch' && inputs.modo == 'Verificar sin enviar'
+        env:
+          MODEL_KEY: ${{ secrets.MODEL_KEY }}
+          NUMERAI_PUBLIC_ID: ${{ secrets.NUMERAI_PUBLIC_ID }}
+          NUMERAI_SECRET_KEY: ${{ secrets.NUMERAI_SECRET_KEY }}
+        run: python "$RUNNER_TEMP/predict_p41n.py" check
+
+      - name: Enviar exclusivamente a P41N
+        if: vars.ENABLE_P41N_SUBMISSIONS == 'true' && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.modo == 'Enviar a P41N'))
+        env:
+          MODEL_KEY: ${{ secrets.MODEL_KEY }}
+          NUMERAI_PUBLIC_ID: ${{ secrets.NUMERAI_PUBLIC_ID }}
+          NUMERAI_SECRET_KEY: ${{ secrets.NUMERAI_SECRET_KEY }}
+          ENABLE_P41N_SUBMISSIONS: ${{ vars.ENABLE_P41N_SUBMISSIONS }}
+        run: python "$RUNNER_TEMP/predict_p41n.py" send
