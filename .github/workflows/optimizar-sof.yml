@@ -1,0 +1,475 @@
+name: SOF - Optimizar grupos de variables
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: optimizar-sof
+  cancel-in-progress: false
+
+jobs:
+  investigar:
+    if: github.ref == 'refs/heads/main' && !github.event.repository.fork
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      OMP_NUM_THREADS: '2'
+      OPENBLAS_NUM_THREADS: '2'
+      MKL_NUM_THREADS: '2'
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+          cache: pip
+      - name: Instalar dependencias
+        run: python -m pip install -r requirements.txt numerai-tools==0.7.2
+      - name: Entrenar SOF-A y SOF-B; comparar con controles congelados
+        env:
+          MODEL_KEY: ${{ secrets.MODEL_KEY }}
+        run: |
+          python -u - <<'PY'
+          """Compare SOF feature groups with frozen SOF and P41N controls. No submissions."""
+          import gc
+          import hashlib
+          import json
+          import logging
+          import os
+          from pathlib import Path
+
+          import lightgbm as lgb
+          import numpy as np
+          import pandas as pd
+          import pyarrow.parquet as pq
+          from cryptography.fernet import Fernet
+          from numerapi import NumerAPI
+          from numerai_tools import scoring
+
+          logging.getLogger("numerapi").setLevel(logging.CRITICAL)
+          VERSION = "v6.0"
+          DATE, ID, TARGET = "date", "numerai_ticker", "target_jupiter_60"
+          BENCH = "lgbm_jupiter_60"
+          SEED, BATCH, EMBARGO = 42, 65536, 105
+          TRAIN_BEFORE = pd.Timestamp("2018-09-21")
+          VAL_START = pd.Timestamp("2019-01-04")
+          VAL_END = pd.Timestamp("2026-09-18")
+          CHECK_START = pd.Timestamp("2024-01-01")
+          CONTROL = "SOF"
+          STRIDE, TREES = 3, 2000
+          PARAMS = dict(
+              objective="regression", n_estimators=TREES, learning_rate=0.01,
+              max_depth=5, num_leaves=31, colsample_bytree=0.1,
+              min_child_samples=20, reg_lambda=0.0, random_state=SEED,
+              n_jobs=2, verbosity=-1,
+          )
+          def download(root, name):
+              path = root / name
+              if not path.exists():
+                  try:
+                      NumerAPI(show_progress_bars=False).download_dataset(f"{VERSION}/{name}", str(path))
+                  except Exception as exc:
+                      path.unlink(missing_ok=True)
+                      raise RuntimeError(f"No se descargó {name}: {type(exc).__name__}") from None
+              print(f"{name}: {path.stat().st_size/1e9:.2f} GB", flush=True)
+              return path
+
+
+          def dates_in_file(pf):
+              result = set()
+              for batch in pf.iter_batches(batch_size=BATCH, columns=[DATE]):
+                  result.update(pd.to_datetime(batch.to_pandas()[DATE], errors="raise").dropna().unique())
+              if not result:
+                  raise ValueError("Sin fechas de validación")
+              return pd.DatetimeIndex(sorted(result))
+
+
+
+          def collect_sof_training(pf, features):
+              # Original notebook kept every third era; v6 uses calendar dates.
+              # Select dates in chronological order, not random rows.
+              dates = dates_in_file(pf)
+              eligible = dates[dates < TRAIN_BEFORE]
+              chosen = eligible[::STRIDE]
+              if len(chosen) < 30:
+                  raise ValueError("Fechas de entrenamiento insuficientes")
+              x_parts, y_parts = [], []
+              rows = 0
+              for batch in pf.iter_batches(batch_size=BATCH, columns=[DATE,TARGET]+features):
+                  df=batch.to_pandas()
+                  dates=pd.to_datetime(df[DATE],errors="raise")
+                  picked=df.loc[dates.isin(chosen) & df[TARGET].notna()]
+                  if picked.empty:
+                      continue
+                  x_parts.append(picked[features].to_numpy(dtype=np.float32))
+                  y_parts.append(picked[TARGET].to_numpy(dtype=np.float32))
+                  rows += len(picked)
+              if not rows:
+                  raise ValueError("Muestra vacía")
+              x=np.ascontiguousarray(np.concatenate(x_parts,axis=0),dtype=np.float32)
+              y=np.concatenate(y_parts)
+              if len(y)!=rows or not np.isfinite(y).all() or np.isinf(x).any() or np.isnan(x).all(axis=1).any():
+                  raise ValueError("Datos de entrenamiento inválidos")
+              del x_parts,y_parts
+              print(f"Fechas elegibles: {len(eligible)}; seleccionadas: {len(chosen)}; filas: {rows:,}",flush=True)
+              print(f"Desde {chosen.min().date()} hasta {chosen.max().date()}; corte: {TRAIN_BEFORE.date()}",flush=True)
+              return x,y,chosen
+
+
+          def predict_validation(pf, features, models, specs):
+              parts = []
+              evaluated = 0
+              for batch in pf.iter_batches(batch_size=BATCH, columns=[DATE, ID, TARGET] + features):
+                  df = batch.to_pandas()
+                  dates = pd.to_datetime(df[DATE], errors="raise")
+                  df = df.loc[dates.between(VAL_START, VAL_END) & df[TARGET].notna()]
+                  if df.empty:
+                      continue
+                  part = df[[DATE, ID, TARGET]].copy()
+                  part[DATE] = pd.to_datetime(part[DATE], errors="raise")
+                  for name, model in models.items():
+                      cols = specs[name][0]
+                      part[name] = model.predict(df[cols].to_numpy(dtype=np.float32), num_threads=2)
+                      if not np.isfinite(part[name]).all():
+                          raise ValueError(f"Predicciones inválidas de {name}")
+                  parts.append(part)
+                  evaluated += len(part)
+                  if len(parts) % 10 == 0:
+                      print(f"Validación: {evaluated:,} filas", flush=True)
+              if not parts:
+                  raise ValueError("Sin datos maduros en periodo fijo")
+              frame = pd.concat(parts, ignore_index=True)
+              if frame.duplicated([DATE, ID]).any():
+                  raise ValueError("IDs duplicados en validación")
+              return frame
+
+
+          def score_date(pred, target, benchmark, neutral, verify=False):
+              # All indices are sorted and identical. One least-squares solve for all
+              # vectors, using the same public primitives as the official scoring functions.
+              benchmark = benchmark.rename("__benchmark")
+              gaussian = scoring.gaussian(scoring.tie_kept_rank(pred.join(benchmark)))
+              neutralized = scoring.neutralize(gaussian, neutral)
+              p = neutralized[pred.columns]
+              b = neutralized["__benchmark"].to_numpy()
+              if not np.isfinite(b).all() or b @ b <= 1e-14:
+                  raise ValueError("Benchmark sin variación neutralizada")
+              ncorr = p.apply(lambda column: scoring.pearson_correlation(scoring.center(target), column))
+              residual = scoring.orthogonalize(p.to_numpy(), b)
+              nbmc = scoring.contribution_scores(residual, target, pred)
+              corr = scoring.numerai_corr(pred, target)
+              if verify:
+                  # Cross-check our shared projection with the official independent calls.
+                  np.testing.assert_allclose(ncorr, scoring.neutral_correlation(pred, neutral, target), rtol=1e-7, atol=1e-9)
+                  np.testing.assert_allclose(nbmc, scoring.neutral_contribution(pred, benchmark, neutral, target), rtol=1e-7, atol=1e-9)
+                  # Identical prediction and benchmark must contribute zero.
+                  same = scoring.neutral_contribution(benchmark.to_frame(), benchmark, neutral, target)
+                  np.testing.assert_allclose(same, 0., atol=1e-10)
+                  print("NCORR y NBMC verificados contra numerai-tools; benchmark contra sí mismo = 0", flush=True)
+              return corr, ncorr, nbmc
+
+
+          def score_validation(frame, bench_path, neutral_path, names):
+              benchmark = pd.read_parquet(bench_path, columns=[DATE, ID, BENCH])
+              benchmark[DATE] = pd.to_datetime(benchmark[DATE], errors="raise")
+              if benchmark.duplicated([DATE, ID]).any():
+                  raise ValueError("IDs duplicados en benchmark")
+              benchmark = benchmark.set_index([DATE, ID])[BENCH]
+              neu_file = pq.ParquetFile(neutral_path)
+              cols = [f"neutralizer_column_{i}" for i in range(300)]
+              if not set([DATE, ID] + cols) <= set(neu_file.schema_arrow.names):
+                  raise ValueError("La matriz de neutralización v6 no tiene las 300 columnas esperadas")
+              groups = frame.groupby(DATE, sort=True)
+              by_date = groups.indices
+              wanted = set(by_date)
+              seen = set()
+              results = []
+              pairwise = []
+              for i in range(neu_file.num_row_groups):
+                  # The v6 neutralizer currently stores one complete era per row group.
+                  date_column = neu_file.read_row_group(i, columns=[DATE]).to_pandas()[DATE]
+                  dates = pd.to_datetime(date_column, errors="raise").unique()
+                  if len(dates) != 1:
+                      raise ValueError("El neutralizador dejó de tener una fecha por row group")
+                  date = pd.Timestamp(dates[0])
+                  if date not in wanted:
+                      continue
+                  if date in seen:
+                      raise ValueError(f"Fecha duplicada del neutralizador: {date.date()}")
+                  seen.add(date)
+                  g = frame.iloc[by_date[date]].set_index(ID).sort_index()
+                  b = benchmark.loc[date]
+                  n = neu_file.read_row_group(i, columns=[ID] + cols).to_pandas().set_index(ID)
+                  if not b.index.is_unique or not n.index.is_unique:
+                      raise ValueError("IDs duplicados en benchmark o neutralizadores")
+                  # Preserve the same common universe for every model and metric.
+                  ids = (g.index.intersection(b.dropna().index)
+                         .intersection(n.dropna().index)).sort_values()
+                  if len(ids) < 0.95 * len(g):
+                      raise ValueError(f"Cobertura inferior a 95% en {date.date()}: {len(ids)}/{len(g)}")
+                  if len(ids) < 100:
+                      raise ValueError("Universo insuficiente")
+                  g, b, n = g.loc[ids], b.loc[ids], n.loc[ids]
+                  pred, target = g[names], g[TARGET]
+                  if not (np.isfinite(n.to_numpy()).all() and np.isfinite(b.to_numpy()).all() and np.isfinite(target.to_numpy()).all()):
+                      raise ValueError("Entradas no finitas")
+                  if pred.nunique().min() < 2 or b.nunique() < 2:
+                      raise ValueError("Predicción o benchmark constante")
+                  corr, ncorr, nbmc = score_date(pred, target, b, n, verify=not results)
+                  if not np.isfinite(np.concatenate([corr.to_numpy(), ncorr.to_numpy(), nbmc.to_numpy()])).all():
+                      raise ValueError(f"Score no finito en {date.date()}")
+                  ranks = pred.join(b.rename("__benchmark")).rank(method="average")
+                  rho = ranks.corr(method="pearson")
+                  if not np.isfinite(rho.to_numpy()).all():
+                      raise ValueError("Correlaciones no finitas")
+                  pairwise.append(rho.loc[names, names].to_numpy())
+                  for name in names:
+                      results.append(dict(date=date, modelo=name, filas=len(ids),
+                                          corr=corr[name], ncorr=ncorr[name], nbmc=nbmc[name],
+                                          rho_sof=rho.loc[name, CONTROL], rho_p41n=rho.loc[name, "P41N"], rho_benchmark=rho.loc[name, "__benchmark"]))
+                  if len(seen) % 20 == 0:
+                      print(f"Scores calculados: {len(seen)}/{len(wanted)} fechas", flush=True)
+              if seen != wanted:
+                  raise ValueError(f"Faltan {len(wanted-seen)} fechas de neutralizadores")
+              return (pd.DataFrame(results).sort_values(["date", "modelo"]),
+                      pd.DataFrame(np.mean(pairwise, axis=0), index=names, columns=names))
+
+
+          def metrics(scores):
+              s = scores.sort_values("date")
+              std = s.nbmc.std(ddof=1)
+              cum = s.nbmc.cumsum()
+              return dict(corr=s["corr"].mean(),
+                          ncorr=s.ncorr.mean(), nbmc=s.nbmc.mean(),
+                          sharpe_nbmc=s.nbmc.mean()/std if std > 0 else np.nan,
+                          positivas_nbmc=(s.nbmc>0).mean(),
+                          drawdown_nbmc=(cum-cum.cummax().clip(lower=0)).min())
+
+
+          def block_ci(difference, block=13):
+              arr = np.asarray(difference, dtype=float)
+              n = len(arr)
+              if n < block * 2:
+                  return np.nan, np.nan
+              rng = np.random.default_rng(SEED)
+              starts = rng.integers(0, n-block+1, size=(2000, int(np.ceil(n/block))))
+              idx = (starts[:, :, None] + np.arange(block)).reshape(2000, -1)[:, :n]
+              return tuple(np.quantile(arr[idx].mean(axis=1), [0.025, 0.975]))
+
+
+
+
+          DIGESTS = {
+              "SOF": "5f20aedb502b0c7b053d2c2135ba1888531afc7d77c450987cfb1d1222242091",
+              "SOF-A": "e230549b77efe41f2e462e8dcbbb951e9b750cb0bfef9c9750ff395ba7cc61d0",
+              "SOF-B": "039754504c9d56592fd78321c2d7a6de8ef63e6df91c41b44f7d1da742c83702",
+          }
+          CANDIDATES = ("SOF-A","SOF-B","SOF-AB")
+          P41N_DIGEST = DIGESTS["SOF-B"]
+
+
+          def digest_features(cols):
+              return hashlib.sha256("\n".join(cols).encode()).hexdigest()
+
+
+          def make_groups(meta):
+              small = [f for f in meta["feature_sets"]["small"] if f!="feature_country"]
+              pool = sorted(set(meta["feature_sets"]["medium"])-set(small)-{"feature_country"})
+              selected = np.random.default_rng(731).permutation(pool)[:200].tolist()
+              groups={"SOF":small,"SOF-A":sorted(selected[:100]),"SOF-B":sorted(selected[100:])}
+              if any(len(g)!=100 or len(set(g))!=100 or digest_features(g)!=DIGESTS[name]
+                     for name,g in groups.items()):
+                  raise ValueError("Los tres grupos ya no coinciden con los experimentos de referencia")
+              if len(set(sum(groups.values(),[])))!=300 or TARGET not in meta["targets"]:
+                  raise ValueError("Grupos o target distintos")
+              return groups
+
+
+          def load_control(path,cipher,expected_name,candidate,cols,trees):
+              payload=json.loads(cipher.decrypt(path.read_bytes()))
+              expected=dict(schema=1, model_name=expected_name, candidate=candidate, dataset=VERSION,
+                            feature_sha256=digest_features(cols),training_before=str(TRAIN_BEFORE.date()),
+                            n_estimators=trees)
+              if any(payload.get(k)!=v for k,v in expected.items()):
+                  raise ValueError("Control cifrado no coincide")
+              if expected_name=="SOF" and (payload.get("training_stride")!=3 or payload.get("training_target")!=TARGET or payload.get("sample_size")!=1_414_273):
+                  raise ValueError("Control SOF distinto")
+              if expected_name=="P41N" and payload.get("sample_size")!=1_000_000:
+                  raise ValueError("Control P41N distinto")
+              model=lgb.Booster(model_str=payload["model"])
+              if model.feature_name()!=cols or model.num_trees()!=trees:
+                  raise ValueError("Control no coincide con variables/árboles esperados")
+              return model
+
+
+          def add_ensemble(frame):
+              r=frame.groupby(DATE,sort=False)[["SOF-A","SOF-B"]].rank(pct=True,method="average")
+              frame["SOF-AB"]=r.mean(axis=1)
+              return frame
+
+
+          def summarize(scores,matrix,out,rows,dates):
+              out.mkdir(parents=True,exist_ok=True)
+              scores.to_csv(out/"scores_por_fecha.csv",index=False)
+              matrix.to_csv(out/"correlacion_predicciones.csv",index_label="modelo",float_format="%.8f")
+              dev=scores[scores.date<CHECK_START-pd.Timedelta(days=EMBARGO)]
+              check=scores[scores.date>=CHECK_START]
+              if (scores.date.nunique(),dev.date.nunique(),check.date.nunique())!=(403,246,142):
+                  raise ValueError("Ventanas distintas de las referencias")
+              recent=check.pivot(index="date",columns="modelo",values="nbmc").sort_index()
+              if recent.isna().any().any():
+                  raise ValueError("Comparación no pareada")
+              results={}
+              for name,group in scores.groupby("modelo"):
+                  total=metrics(group)
+                  development=metrics(dev[dev.modelo==name])
+                  comprobacion=metrics(check[check.modelo==name])
+                  delta=recent[name]-recent["SOF"]
+                  lo,hi=block_ci(delta)
+                  vals=dict(total=total,development=development,check=comprobacion,
+                            delta_check=float(delta.mean()),ci95=[float(lo),float(hi)],
+                            rho_sof=float(group.rho_sof.mean()),rho_p41n=float(group.rho_p41n.mean()),
+                            rho_benchmark=float(group.rho_benchmark.mean()))
+                  results[name]=vals
+              # Catch unexpected changes to common scoring or historical data before comparing.
+              expected={"SOF":(.013152,.016181,-.002163,-.000780),
+                        "P41N":(.017336,.020321,.001403,.002155)}
+              for name,reference in expected.items():
+                  r=results[name]
+                  got=(r["total"]["corr"],r["total"]["ncorr"],r["total"]["nbmc"],r["check"]["nbmc"])
+                  if not np.allclose(got,reference,rtol=0,atol=5e-6):
+                      raise ValueError(f"El control {name} dejó de reproducir sus métricas históricas")
+              best=max(CANDIDATES,key=lambda name:results[name]["development"]["nbmc"])
+              lines=[
+                  "# SOF · Optimización de grupos de variables",
+                  f"Muestra de {rows:,} filas en {len(dates)} fechas; cada tercera fecha; target Jupiter 60; 2,000 árboles.",
+                  "SOF y P41N son los controles congelados. A y B: mismos hiperparámetros de SOF con dos grupos disjuntos de 100 variables.",
+                  "SOF-AB: promedio de rangos por fecha, pesos 50/50 propuestos de antemano.",
+                  "Ventanas fijas: 403 fechas totales; desarrollo 246; comprobación 142; embargo 105 días.",
+                  "Todos los scores contra Jupiter 60 y neutralizadores oficiales. NMMC no disponible.",
+                  "",
+                  "| Modelo | CORR total | NCORR total | NBMC total | NBMC desarrollo | NBMC comprobación | Δ vs SOF comprobación | Sharpe NBMC* |",
+                  "|---|---:|---:|---:|---:|---:|---:|---:|",
+              ]
+              table=[]
+              for name in ("SOF","P41N",*sorted(CANDIDATES,key=lambda k:results[k]["development"]["nbmc"],reverse=True)):
+                  r=results[name]
+                  t,d,c=r["total"],r["development"],r["check"]
+                  lines.append(f"| {name} | {t['corr']:.6f} | {t['ncorr']:.6f} | {t['nbmc']:.6f} | {d['nbmc']:.6f} | {c['nbmc']:.6f} | {r['delta_check']:+.6f} | {t['sharpe_nbmc']:.4f} |")
+                  table.append(dict(modelo=name,**t,nbmc_desarrollo=d["nbmc"],nbmc_comprobacion=c["nbmc"],
+                               delta_check=r["delta_check"],ci95_inf=r["ci95"][0],ci95_sup=r["ci95"][1],
+                               rho_sof=r["rho_sof"],rho_p41n=r["rho_p41n"],rho_benchmark=r["rho_benchmark"]))
+              pd.DataFrame(table).to_csv(out/"comparacion.csv",index=False)
+              r=results[best]
+              lines.extend([
+                  "", f"**Mayor NBMC de desarrollo entre candidatos: {best}.**",
+                  f"Δ de comprobación frente a SOF: {r['delta_check']:+.6f}; intervalo bootstrap por bloques de 13 fechas (aprox. 95%): [{r['ci95'][0]:+.6f}, {r['ci95'][1]:+.6f}].",
+                  "No hay aprobación automática; compara desempeño y diversidad, incluyendo la comprobación.",
+                  "", "### Diversidad y estabilidad",
+                  "| Modelo | ρ SOF | ρ P41N | ρ benchmark | NBMC positivo | Drawdown NBMC |",
+                  "|---|---:|---:|---:|---:|---:|",
+              ])
+              for row in table:
+                  lines.append(f"| {row['modelo']} | {row['rho_sof']:.4f} | {row['rho_p41n']:.4f} | {row['rho_benchmark']:.4f} | {row['positivas_nbmc']:.2%} | {row['drawdown_nbmc']:.6f} |")
+              lines.extend(["", "* Sharpe sin anualizar; ventanas solapadas. Histórico reutilizado y selección exploratoria, no validación prospectiva. No estima ganancias.",
+                            "No se realizan envíos, modificaciones de stake ni cambios al modelo de producción."])
+              return results,lines
+
+
+          def make_bundles(models,results,cipher,out,rows,dates):
+              out.mkdir(parents=True,exist_ok=True)
+              manifest={}
+              # Store only Fernet ciphertext. Control models remain unchanged.
+              for candidate,members in {"SOF-A":["SOF-A"],"SOF-B":["SOF-B"],"SOF-AB":["SOF-A","SOF-B"]}.items():
+                  payload=dict(schema=2,model_name="SOF",candidate=candidate,dataset=VERSION,
+                        training_before=str(TRAIN_BEFORE.date()),training_stride=STRIDE,training_target=TARGET,
+                        sample_size=rows,training_dates=len(dates),n_estimators=TREES,
+                        combine="rank_average" if len(members)>1 else "single",
+                        historical_scores=results[candidate],components=[
+                          dict(name=name,feature_sha256=digest_features(models[name].feature_name()),
+                               model=models[name].model_to_string()) for name in members])
+                  plaintext=json.dumps(payload,separators=(",",":"),allow_nan=False).encode()
+                  encrypted=cipher.encrypt(plaintext)
+                  assert cipher.decrypt(encrypted)==plaintext
+                  path=out/f"model-{candidate.lower()}.enc"
+                  path.write_bytes(encrypted)
+                  manifest[candidate]={"filename":path.name,"sha256":hashlib.sha256(encrypted).hexdigest()}
+              return manifest
+
+
+          def main(root,out):
+              root.mkdir(parents=True,exist_ok=True)
+              cipher=Fernet(os.environ["MODEL_KEY"].encode())
+              meta=json.loads(download(root,"features.json").read_text())
+              groups=make_groups(meta)
+              models={
+                "SOF":load_control(Path("model-sof.enc"),cipher,"SOF","SOF-V6-J60",groups["SOF"],TREES),
+                "P41N":load_control(Path("model-p41n.enc"),cipher,"P41N","1M-FEAT-B",groups["SOF-B"],300),
+              }
+              print("Controles SOF y P41N descifrados y verificados.",flush=True)
+              train_path,val_path=download(root,"train.parquet"),download(root,"validation.parquet")
+              train,val=pq.ParquetFile(train_path),pq.ParquetFile(val_path)
+              all_features=groups["SOF"]+groups["SOF-A"]+groups["SOF-B"]
+              train_features=groups["SOF-A"]+groups["SOF-B"]
+              if not set([DATE,ID,TARGET]+train_features)<=set(train.schema_arrow.names):
+                  raise ValueError("Columnas de entrenamiento faltantes")
+              if not set([DATE,ID,TARGET]+all_features)<=set(val.schema_arrow.names):
+                  raise ValueError("Columnas de validación faltantes")
+              if dates_in_file(val).min()-pd.Timedelta(days=EMBARGO)!=TRAIN_BEFORE:
+                  raise ValueError("Cambió la fecha de corte")
+              x,y,dates=collect_sof_training(train,train_features)
+              rows=len(y)
+              if rows!=1_414_273 or len(dates)!=274:
+                  raise ValueError("La muestra de SOF cambió")
+              for idx,name in enumerate(("SOF-A","SOF-B")):
+                  print(f"Entrenando {name}: {rows:,} filas, {TREES} árboles",flush=True)
+                  sample=pd.DataFrame(np.array(x[:,idx*100:(idx+1)*100],dtype=np.float32,order="C",copy=True),columns=groups[name])
+                  model=lgb.LGBMRegressor(**PARAMS).fit(sample,y).booster_
+                  if model.num_trees()!=TREES or model.feature_name()!=groups[name]:
+                      raise ValueError("Modelo entrenado incorrecto")
+                  models[name]=model
+                  del sample
+                  gc.collect()
+              del x,y
+              gc.collect()
+              train.close()
+              train_path.unlink()
+              specs={name:(model.feature_name(),TARGET,rows) for name,model in models.items()}
+              frame=add_ensemble(predict_validation(val,all_features,models,specs))
+              val.close()
+              val_path.unlink()
+              bench=download(root,"validation_benchmark_models.parquet")
+              neutral=download(root,"validation_neutralizer.parquet")
+              scores,matrix=score_validation(frame,bench,neutral,["SOF","P41N","SOF-A","SOF-B","SOF-AB"])
+              results,lines=summarize(scores,matrix,out,rows,dates)
+              manifest=make_bundles(models,results,cipher,out/"candidatos-cifrados",rows,dates)
+              (out/"diseno.json").write_text(json.dumps(dict(groups=groups,params=PARAMS,modelos=manifest),indent=2),encoding="utf-8")
+              lines.extend(["","### Candidatos cifrados (solo para revisión, no activados)","",
+                            "| Candidato | Archivo | SHA256 |","|---|---|---|"])
+              for name,item in manifest.items():
+                  lines.append(f"| {name} | {item['filename']} | `{item['sha256']}` |")
+              lines.append("Descarga el artifact si se necesita promover un candidato. Los archivos son cifrados; el workflow de producción actual no los admite.")
+              text="\n".join(lines)+"\n"
+              (out/"resumen.md").write_text(text,encoding="utf-8")
+              print(text,flush=True)
+              if os.getenv("GITHUB_STEP_SUMMARY"):
+                  with open(os.environ["GITHUB_STEP_SUMMARY"],"a",encoding="utf-8") as f:f.write(text)
+
+
+          if __name__=="__main__":
+              try:
+                  main(Path(os.environ["RUNNER_TEMP"])/"sof-opt-data",Path("resultados-sof-opt"))
+              except Exception as exc:
+                  raise SystemExit(f"Error en SOF experimental: {type(exc).__name__}. Revisa los controles y los datos.") from None
+          PY
+      - name: Guardar resultados y candidatos cifrados
+        uses: actions/upload-artifact@v4
+        with:
+          name: resultados-sof-opt
+          path: resultados-sof-opt/
+          if-no-files-found: error
+          retention-days: 14
