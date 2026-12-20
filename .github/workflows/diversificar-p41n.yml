@@ -1,0 +1,465 @@
+name: P41N - Diversificación de señales
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: p41n-diversificacion
+  cancel-in-progress: false
+
+jobs:
+  investigar:
+    if: github.ref == 'refs/heads/main' && !github.event.repository.fork
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      OMP_NUM_THREADS: '2'
+      OPENBLAS_NUM_THREADS: '2'
+      MKL_NUM_THREADS: '2'
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+          cache: pip
+      - name: Instalar dependencias
+        run: python -m pip install -r requirements.txt numerai-tools==0.7.2
+      - name: Entrenar señales alternativas y evaluar ensembles
+        run: |
+          python -u - <<'PY'
+          """P41N: compare alternative features, targets and fixed-weight rank ensembles. Read-only."""
+          import gc
+          import json
+          import os
+          import shutil
+          from pathlib import Path
+
+          import lightgbm as lgb
+          import numpy as np
+          import pandas as pd
+          import pyarrow.parquet as pq
+          from numerapi import NumerAPI
+          from numerai_tools import scoring
+
+          VERSION = "v6.0"
+          DATE, ID, TARGET = "date", "numerai_ticker", "target_jupiter_60"
+          ALT20, ALT60 = "target_jupiter_20", "target_factor_feat_neutral_60"
+          TARGETS = [TARGET, ALT20, ALT60]
+          BENCH = "lgbm_jupiter_60"
+          SEED, FEATURE_SEED, BATCH, EMBARGO = 42, 731, 65536, 105
+          TRAIN_BEFORE = pd.Timestamp("2018-09-21")
+          VAL_START = pd.Timestamp("2019-01-04")
+          VAL_END = pd.Timestamp("2026-09-18")
+          CHECK_START = pd.Timestamp("2024-01-01")
+          CONTROL = "SURVIVAL"
+          CONTROL_SIZE, SAMPLE_SIZE = 200_000, 1_000_000
+          TREES = 300
+          PARAMS = dict(
+              objective="regression", learning_rate=0.05,
+              max_depth=5, num_leaves=31, min_child_samples=100,
+              colsample_bytree=0.3, reg_lambda=1.0,
+              random_state=SEED, n_jobs=2, verbosity=-1, n_estimators=TREES,
+          )
+
+
+          def download(root, name):
+              path = root / name
+              if not path.exists():
+                  try:
+                      NumerAPI(show_progress_bars=False).download_dataset(f"{VERSION}/{name}", str(path))
+                  except Exception as exc:
+                      path.unlink(missing_ok=True)
+                      raise RuntimeError(f"No se descargó {name}: {type(exc).__name__}") from None
+              print(f"{name}: {path.stat().st_size/1e9:.2f} GB", flush=True)
+              return path
+
+
+          def dates_in_file(pf):
+              result = set()
+              for batch in pf.iter_batches(batch_size=BATCH, columns=[DATE]):
+                  result.update(pd.to_datetime(batch.to_pandas()[DATE], errors="raise").dropna().unique())
+              if not result:
+                  raise ValueError("Sin fechas de validación")
+              return pd.DatetimeIndex(sorted(result))
+
+
+          def make_specs(meta):
+              small = [f for f in meta["feature_sets"]["small"] if f != "feature_country"]
+              pool = sorted(set(meta["feature_sets"]["medium"]) - set(small) - {"feature_country"})
+              if len(small) != 100 or len(set(small)) != 100 or len(pool) < 200:
+                  raise ValueError("Cambió la composición esperada de grupos v6")
+              if not set(TARGETS) <= set(meta["targets"]):
+                  raise ValueError("Targets alternativos no disponibles")
+              chosen = np.random.default_rng(FEATURE_SEED).permutation(pool)[:200].tolist()
+              a, b = sorted(chosen[:100]), sorted(chosen[100:])
+              specs = {
+                  CONTROL: (small, TARGET, CONTROL_SIZE),
+                  "1M-J60": (small, TARGET, SAMPLE_SIZE),
+                  "1M-FEAT-A": (a, TARGET, SAMPLE_SIZE),
+                  "1M-FEAT-B": (b, TARGET, SAMPLE_SIZE),
+                  "1M-J20": (small, ALT20, SAMPLE_SIZE),
+                  "1M-FN60": (small, ALT60, SAMPLE_SIZE),
+              }
+              features = small + a + b
+              if len(set(features)) != 300 or not all(f.startswith("feature_") for f in features):
+                  raise ValueError("Grupos de variables inesperados")
+              return specs, features
+
+
+          def choose_rows(pf):
+              # Reproduce the previous experiment's uniform priorities in physical row order.
+              candidates, priorities = [], []
+              rng = np.random.default_rng(SEED)
+              offset = 0
+              for batch in pf.iter_batches(batch_size=BATCH, columns=[DATE, TARGET]):
+                  df = batch.to_pandas()
+                  mask = (pd.to_datetime(df[DATE], errors="raise") < TRAIN_BEFORE) & df[TARGET].notna()
+                  idx = np.flatnonzero(mask.to_numpy()) + offset
+                  candidates.append(idx)
+                  priorities.append(rng.random(len(idx)))
+                  offset += len(df)
+              idx = np.concatenate(candidates)
+              priority = np.concatenate(priorities)
+              if len(idx) < SAMPLE_SIZE:
+                  raise ValueError("No hay suficientes filas elegibles")
+              ordered = idx[np.argsort(priority, kind="stable")[:SAMPLE_SIZE]]
+              print(f"Filas elegibles: {len(idx):,}; muestra común: {len(ordered):,}", flush=True)
+              return ordered, len(idx)
+
+
+          def collect_training(pf, features, root):
+              chosen, seen = choose_rows(pf)
+              # Store only the selected rows, ordered by the same random priorities.
+              n = len(chosen)
+              x = np.memmap(root / "x.bin", mode="w+", dtype=np.float32, shape=(n, len(features)))
+              y = np.empty((n, len(TARGETS)), dtype=np.float32)
+              destinations = np.argsort(chosen)
+              source = chosen[destinations]
+              offset, copied = 0, 0
+              for batch in pf.iter_batches(batch_size=BATCH, columns=TARGETS + features):
+                  end = offset + batch.num_rows
+                  lo, hi = np.searchsorted(source, [offset, end])
+                  if hi > lo:
+                      df = batch.take(source[lo:hi] - offset).to_pandas()
+                      dest = destinations[lo:hi]
+                      x[dest] = df[features].to_numpy(dtype=np.float32)
+                      y[dest] = df[TARGETS].to_numpy(dtype=np.float32)
+                      copied += len(dest)
+                  offset = end
+              if copied != n or not np.isfinite(y[:, 0]).all():
+                  raise ValueError("Muestra o target principal inválidos")
+              x.flush()
+              return x, y, seen
+
+
+          def fit_models(x, y, features, specs):
+              models, counts = {}, {}
+              column_ids = {f: i for i, f in enumerate(features)}
+              for name, (cols, target_name, size) in specs.items():
+                  target = y[:size, TARGETS.index(target_name)]
+                  valid = np.isfinite(target)
+                  rows = np.flatnonzero(valid)
+                  if len(rows) < 0.95 * size:
+                      raise ValueError(f"Cobertura insuficiente de {target_name}: {len(rows)}/{size}")
+                  indices = [column_ids[c] for c in cols]
+                  data = x[np.ix_(rows, indices)]
+                  sample = pd.DataFrame(data, columns=cols)
+                  print(f"Entrenando {name}: {len(rows):,} filas; {len(cols)} variables; {target_name}", flush=True)
+                  fitted = lgb.LGBMRegressor(**PARAMS).fit(sample, target[rows]).booster_
+                  if fitted.num_trees() != TREES:
+                      raise ValueError(f"Árboles inesperados de {name}")
+                  models[name] = fitted
+                  counts[name] = int(len(rows))
+                  del data, sample, fitted
+                  gc.collect()
+              return models, counts
+
+
+          def predict_validation(pf, features, models, specs):
+              parts = []
+              evaluated = 0
+              for batch in pf.iter_batches(batch_size=BATCH, columns=[DATE, ID, TARGET] + features):
+                  df = batch.to_pandas()
+                  dates = pd.to_datetime(df[DATE], errors="raise")
+                  df = df.loc[dates.between(VAL_START, VAL_END) & df[TARGET].notna()]
+                  if df.empty:
+                      continue
+                  part = df[[DATE, ID, TARGET]].copy()
+                  part[DATE] = pd.to_datetime(part[DATE], errors="raise")
+                  for name, model in models.items():
+                      cols = specs[name][0]
+                      part[name] = model.predict(df[cols].to_numpy(dtype=np.float32), num_threads=2)
+                      if not np.isfinite(part[name]).all():
+                          raise ValueError(f"Predicciones inválidas de {name}")
+                  parts.append(part)
+                  evaluated += len(part)
+                  if len(parts) % 10 == 0:
+                      print(f"Validación: {evaluated:,} filas", flush=True)
+              if not parts:
+                  raise ValueError("Sin datos maduros en periodo fijo")
+              frame = pd.concat(parts, ignore_index=True)
+              if frame.duplicated([DATE, ID]).any():
+                  raise ValueError("IDs duplicados en validación")
+              return frame
+
+
+          def add_ensembles(frame, names):
+              # Rank each component within its date BEFORE averaging. No fitted weights.
+              ranks = frame.groupby(DATE, sort=False)[names].rank(method="average", pct=True)
+              definitions = {
+                  "ENS-TARGETS": ["1M-J60", "1M-J20", "1M-FN60"],
+                  "ENS-FEATURES": ["1M-J60", "1M-FEAT-A", "1M-FEAT-B"],
+                  "ENS-DIVERSO": ["1M-J60", "1M-J20", "1M-FN60", "1M-FEAT-A", "1M-FEAT-B"],
+              }
+              for name, members in definitions.items():
+                  frame[name] = ranks[members].mean(axis=1)
+              # Give the control and diversified ensemble equal weight, not the underlying six models.
+              diverse_rank = frame.groupby(DATE, sort=False)["ENS-DIVERSO"].rank(method="average", pct=True)
+              frame["ENS-SURVIVAL"] = 0.5 * (ranks[CONTROL] + diverse_rank)
+              return list(names) + list(definitions) + ["ENS-SURVIVAL"], definitions
+
+
+          def score_date(pred, target, benchmark, neutral, verify=False):
+              # All indices are sorted and identical. One least-squares solve for all
+              # vectors, using the same public primitives as the official scoring functions.
+              benchmark = benchmark.rename("__benchmark")
+              gaussian = scoring.gaussian(scoring.tie_kept_rank(pred.join(benchmark)))
+              neutralized = scoring.neutralize(gaussian, neutral)
+              p = neutralized[pred.columns]
+              b = neutralized["__benchmark"].to_numpy()
+              if not np.isfinite(b).all() or b @ b <= 1e-14:
+                  raise ValueError("Benchmark sin variación neutralizada")
+              ncorr = p.apply(lambda column: scoring.pearson_correlation(scoring.center(target), column))
+              residual = scoring.orthogonalize(p.to_numpy(), b)
+              nbmc = scoring.contribution_scores(residual, target, pred)
+              corr = scoring.numerai_corr(pred, target)
+              if verify:
+                  # Cross-check our shared projection with the official independent calls.
+                  np.testing.assert_allclose(ncorr, scoring.neutral_correlation(pred, neutral, target), rtol=1e-7, atol=1e-9)
+                  np.testing.assert_allclose(nbmc, scoring.neutral_contribution(pred, benchmark, neutral, target), rtol=1e-7, atol=1e-9)
+                  # Identical prediction and benchmark must contribute zero.
+                  same = scoring.neutral_contribution(benchmark.to_frame(), benchmark, neutral, target)
+                  np.testing.assert_allclose(same, 0., atol=1e-10)
+                  print("NCORR y NBMC verificados contra numerai-tools; benchmark contra sí mismo = 0", flush=True)
+              return corr, ncorr, nbmc
+
+
+          def score_validation(frame, bench_path, neutral_path, names):
+              benchmark = pd.read_parquet(bench_path, columns=[DATE, ID, BENCH])
+              benchmark[DATE] = pd.to_datetime(benchmark[DATE], errors="raise")
+              if benchmark.duplicated([DATE, ID]).any():
+                  raise ValueError("IDs duplicados en benchmark")
+              benchmark = benchmark.set_index([DATE, ID])[BENCH]
+              neu_file = pq.ParquetFile(neutral_path)
+              cols = [f"neutralizer_column_{i}" for i in range(300)]
+              if not set([DATE, ID] + cols) <= set(neu_file.schema_arrow.names):
+                  raise ValueError("La matriz de neutralización v6 no tiene las 300 columnas esperadas")
+              groups = frame.groupby(DATE, sort=True)
+              by_date = groups.indices
+              wanted = set(by_date)
+              seen = set()
+              results = []
+              pairwise = []
+              for i in range(neu_file.num_row_groups):
+                  # The v6 neutralizer currently stores one complete era per row group.
+                  date_column = neu_file.read_row_group(i, columns=[DATE]).to_pandas()[DATE]
+                  dates = pd.to_datetime(date_column, errors="raise").unique()
+                  if len(dates) != 1:
+                      raise ValueError("El neutralizador dejó de tener una fecha por row group")
+                  date = pd.Timestamp(dates[0])
+                  if date not in wanted:
+                      continue
+                  if date in seen:
+                      raise ValueError(f"Fecha duplicada del neutralizador: {date.date()}")
+                  seen.add(date)
+                  g = frame.iloc[by_date[date]].set_index(ID).sort_index()
+                  b = benchmark.loc[date]
+                  n = neu_file.read_row_group(i, columns=[ID] + cols).to_pandas().set_index(ID)
+                  if not b.index.is_unique or not n.index.is_unique:
+                      raise ValueError("IDs duplicados en benchmark o neutralizadores")
+                  # Preserve the same common universe for every model and metric.
+                  ids = (g.index.intersection(b.dropna().index)
+                         .intersection(n.dropna().index)).sort_values()
+                  if len(ids) < 0.95 * len(g):
+                      raise ValueError(f"Cobertura inferior a 95% en {date.date()}: {len(ids)}/{len(g)}")
+                  if len(ids) < 100:
+                      raise ValueError("Universo insuficiente")
+                  g, b, n = g.loc[ids], b.loc[ids], n.loc[ids]
+                  pred, target = g[names], g[TARGET]
+                  if not (np.isfinite(n.to_numpy()).all() and np.isfinite(b.to_numpy()).all() and np.isfinite(target.to_numpy()).all()):
+                      raise ValueError("Entradas no finitas")
+                  if pred.nunique().min() < 2 or b.nunique() < 2:
+                      raise ValueError("Predicción o benchmark constante")
+                  corr, ncorr, nbmc = score_date(pred, target, b, n, verify=not results)
+                  if not np.isfinite(np.concatenate([corr.to_numpy(), ncorr.to_numpy(), nbmc.to_numpy()])).all():
+                      raise ValueError(f"Score no finito en {date.date()}")
+                  ranks = pred.join(b.rename("__benchmark")).rank(method="average")
+                  rho = ranks.corr(method="pearson")
+                  if not np.isfinite(rho.to_numpy()).all():
+                      raise ValueError("Correlaciones no finitas")
+                  pairwise.append(rho.loc[names, names].to_numpy())
+                  for name in names:
+                      results.append(dict(date=date, modelo=name, filas=len(ids),
+                                          corr=corr[name], ncorr=ncorr[name], nbmc=nbmc[name],
+                                          rho_survival=rho.loc[name, CONTROL], rho_benchmark=rho.loc[name, "__benchmark"]))
+                  if len(seen) % 20 == 0:
+                      print(f"Scores calculados: {len(seen)}/{len(wanted)} fechas", flush=True)
+              if seen != wanted:
+                  raise ValueError(f"Faltan {len(wanted-seen)} fechas de neutralizadores")
+              return (pd.DataFrame(results).sort_values(["date", "modelo"]),
+                      pd.DataFrame(np.mean(pairwise, axis=0), index=names, columns=names))
+
+
+          def metrics(scores):
+              s = scores.sort_values("date")
+              std = s.nbmc.std(ddof=1)
+              cum = s.nbmc.cumsum()
+              return dict(corr=s["corr"].mean(),
+                          ncorr=s.ncorr.mean(), nbmc=s.nbmc.mean(),
+                          sharpe_nbmc=s.nbmc.mean()/std if std > 0 else np.nan,
+                          positivas_nbmc=(s.nbmc>0).mean(),
+                          drawdown_nbmc=(cum-cum.cummax().clip(lower=0)).min())
+
+
+          def block_ci(difference, block=13):
+              arr = np.asarray(difference, dtype=float)
+              n = len(arr)
+              if n < block * 2:
+                  return np.nan, np.nan
+              rng = np.random.default_rng(SEED)
+              starts = rng.integers(0, n-block+1, size=(2000, int(np.ceil(n/block))))
+              idx = (starts[:, :, None] + np.arange(block)).reshape(2000, -1)[:, :n]
+              return tuple(np.quantile(arr[idx].mean(axis=1), [0.025, 0.975]))
+
+
+          def report(scores, matrix, out, specs, counts, seen, definitions):
+              out.mkdir(parents=True, exist_ok=True)
+              scores.to_csv(out / "scores_por_fecha.csv", index=False)
+              matrix.to_csv(out / "correlacion_predicciones.csv", index_label="modelo", float_format="%.8f")
+              manifest = dict(dataset=VERSION, training_before=str(TRAIN_BEFORE.date()),
+                              validation_start=str(VAL_START.date()), validation_end=str(VAL_END.date()),
+                              seed=SEED, feature_seed=FEATURE_SEED, params=PARAMS,
+                              models={name: dict(features=cols, target=target, sample_requested=size,
+                                                 sample_effective=counts[name])
+                                      for name, (cols, target, size) in specs.items()},
+                              equal_weight_rank_ensembles=definitions,
+                              ens_survival="50% rank SURVIVAL + 50% rank ENS-DIVERSO")
+              (out / "diseno.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+
+              dev = scores.loc[scores.date < CHECK_START - pd.Timedelta(days=EMBARGO)]
+              check = scores.loc[scores.date >= CHECK_START]
+              if dev.date.nunique() < 26 or check.date.nunique() < 26:
+                  raise ValueError("Periodos de comparación insuficientes")
+              paired = check.pivot(index="date", columns="modelo", values="nbmc").sort_index()
+              if paired.isna().any().any():
+                  raise ValueError("La comparación dejó de ser pareada")
+              lines = [
+                  "# P41N · Diversificación de señales y NBMC",
+                  f"Observaciones elegibles: {seen:,}; control 200,000; candidatos 1,000,000; 300 árboles; 100 variables por modelo.",
+                  f"Entrenamiento anterior a {TRAIN_BEFORE.date()}. Validación fija: {VAL_START.date()} a {VAL_END.date()}.",
+                  f"Desarrollo: {dev.date.min().date()} a {dev.date.max().date()} ({dev.date.nunique()} fechas).",
+                  f"Comprobación: {check.date.min().date()} a {check.date.max().date()} ({check.date.nunique()} fechas).",
+                  "Embargo de 105 días entre desarrollo y comprobación. El total incluye también el intervalo intermedio.",
+                  "Todas las señales se evalúan contra Jupiter 60, con lgbm_jupiter_60 y los 300 neutralizadores oficiales.",
+                  "Los periodos ya se han consultado; esta evaluación es exploratoria, no una prueba inédita. NMMC no disponible.",
+                  "",
+                  "| Modelo | CORR total | NCORR total | NBMC total | NBMC desarrollo | NBMC comprobación | Δ comprobación vs SURVIVAL | Sharpe NBMC* |",
+                  "|---|---:|---:|---:|---:|---:|---:|---:|",
+              ]
+              rows = []
+              for name, group in scores.groupby("modelo"):
+                  m = metrics(group)
+                  d = dev.loc[dev.modelo == name, "nbmc"].mean()
+                  c = paired[name].mean()
+                  delta = paired[name] - paired[CONTROL]
+                  lo, hi = block_ci(delta)
+                  rows.append(dict(modelo=name, **m, nbmc_desarrollo=d, nbmc_comprobacion=c,
+                                   delta_comprobacion=delta.mean(), delta_ic95_inf=lo, delta_ic95_sup=hi,
+                                   rho_survival=group.rho_survival.mean(), rho_benchmark=group.rho_benchmark.mean()))
+              rows.sort(key=lambda r: (r["modelo"] != CONTROL, -r["nbmc_desarrollo"]))
+              for r in rows:
+                  lines.append(f"| {r['modelo']} | {r['corr']:.6f} | {r['ncorr']:.6f} | {r['nbmc']:.6f} | {r['nbmc_desarrollo']:.6f} | {r['nbmc_comprobacion']:.6f} | {r['delta_comprobacion']:+.6f} | {r['sharpe_nbmc']:.4f} |")
+              pd.DataFrame(rows).to_csv(out / "comparacion.csv", index=False)
+              best = next(r for r in rows if r["modelo"] != CONTROL)
+              control = next(r for r in rows if r["modelo"] == CONTROL)
+              lines.extend([
+                  "",
+                  f"**Mejor candidato por NBMC de desarrollo: {best['modelo']}.**",
+                  f"Δ NBMC comprobación: {best['delta_comprobacion']:+.6f}. Intervalo bootstrap por bloques de 13 fechas (aprox. 95%): [{best['delta_ic95_inf']:+.6f}, {best['delta_ic95_sup']:+.6f}].",
+                  "El candidato supera al control en desarrollo." if best["nbmc_desarrollo"] > control["nbmc_desarrollo"]
+                      else "Ningún candidato supera al control en desarrollo.",
+                  "",
+                  "## Diversidad (Spearman medio por fecha) y estabilidad",
+                  "",
+                  "| Modelo | ρ SURVIVAL | ρ benchmark | Fechas con NBMC positivo | Drawdown NBMC acumulado |",
+                  "|---|---:|---:|---:|---:|",
+              ])
+              for r in rows:
+                  lines.append(f"| {r['modelo']} | {r['rho_survival']:.4f} | {r['rho_benchmark']:.4f} | {r['positivas_nbmc']:.2%} | {r['drawdown_nbmc']:.6f} |")
+              lines.extend(["", "## Diseño", "",
+                            "| Modelo base | Target | Filas efectivas |", "|---|---|---:|"])
+              for name, (_, targ, _) in specs.items():
+                  lines.append(f"| {name} | {targ} | {counts[name]:,} |")
+              lines.extend([
+                  "",
+                  "FEAT-A y FEAT-B: grupos disjuntos de 100 variables elegidos de medium fuera de small, con semilla fija, sin consultar validación.",
+                  "Ensembles: promedio de rangos por fecha, con pesos iguales; ENS-SURVIVAL combina 50% SURVIVAL y 50% ENS-DIVERSO (ambos por rango).",
+                  "* Sharpe sin anualizar. Ventanas de 60 días solapadas; intervalos exploratorios y sin ajuste por selección múltiple. No estiman ganancias.",
+                  "No se guardan modelos entrenados, predicciones individuales, credenciales ni se realizan envíos. No se modifica el stake.",
+              ])
+              summary = "\n".join(lines) + "\n"
+              (out / "resumen.md").write_text(summary, encoding="utf-8")
+              print(summary, flush=True)
+              if os.getenv("GITHUB_STEP_SUMMARY"):
+                  with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
+                      f.write(summary)
+
+
+          def main(root, out):
+              root.mkdir(parents=True, exist_ok=True)
+              print(f"Espacio libre al inicio: {shutil.disk_usage(root).free/2**30:.2f} GiB", flush=True)
+              meta = json.loads(download(root, "features.json").read_text())
+              specs, features = make_specs(meta)
+              train_path, val_path = download(root, "train.parquet"), download(root, "validation.parquet")
+              train, val = pq.ParquetFile(train_path), pq.ParquetFile(val_path)
+              if not set([DATE, ID] + TARGETS + features) <= set(train.schema_arrow.names):
+                  raise ValueError("Columnas faltantes en train")
+              if not set([DATE, ID, TARGET] + features) <= set(val.schema_arrow.names):
+                  raise ValueError("Columnas faltantes en validation")
+              if dates_in_file(val).min() - pd.Timedelta(days=EMBARGO) != TRAIN_BEFORE:
+                  raise ValueError("Cambió la fecha de corte respecto al experimento anterior")
+              x, y, seen = collect_training(train, features, root)
+              models, counts = fit_models(x, y, features, specs)
+              del x, y
+              gc.collect()
+              (root / "x.bin").unlink()
+              train.close()
+              train_path.unlink()
+              frame = predict_validation(val, features, models, specs)
+              val.close()
+              val_path.unlink()
+              del models
+              gc.collect()
+              names, definitions = add_ensembles(frame, list(specs))
+              bench = download(root, "validation_benchmark_models.parquet")
+              neutral = download(root, "validation_neutralizer.parquet")
+              scores, matrix = score_validation(frame, bench, neutral, names)
+              report(scores, matrix, out, specs, counts, seen, definitions)
+
+
+          if __name__ == "__main__":
+              base = Path(os.environ.get("RUNNER_TEMP", "."))
+              main(base / "p41n3-data", Path("resultados-p41n-diversificacion"))
+          PY
+      - name: Guardar resultados de comparación
+        uses: actions/upload-artifact@v4
+        with:
+          name: resultados-p41n-diversificacion
+          path: resultados-p41n-diversificacion/
+          if-no-files-found: error
+          retention-days: 30
