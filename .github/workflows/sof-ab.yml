@@ -12,8 +12,11 @@ on:
           - Verificar sin enviar
           - Simular sin cuenta
           - Enviar a SOF
-  schedule:
-    - cron: '17,32,52 12 * * 2-6'
+    schedule:
+    - cron: '7,17,27,37,47,57 12-13 * * 2-6'
+    - cron: '17,47 14-15 * * 2-6'
+    - cron: '17 16-23 * * 6'
+    - cron: '17,47 0-15 * * 0'
 
 permissions:
   contents: read
